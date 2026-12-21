@@ -112,7 +112,11 @@ def estimate_temp_bytes(plan: ExecutionPlan) -> int:
 
 
 def _run_ops(plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[TensorDesc], arena: Arena,
-             vals: list[TensorDesc], pos: list[int], res: ExecResult, sens: str) -> None:
+             res: ExecResult, sens: str) -> None:
+    vals: list[TensorDesc] = []
+    pos: list[int] = []
+    for v in range(plan.value_count()):
+        pos.append(-1)
     # Borrow every binding as a view: the caller's tensors then refuse close()
     # (RESOURCE_BUSY) until the job arena releases the views.
     for v in range(plan.value_count()):
@@ -162,6 +166,32 @@ def _run_ops(plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[Tensor
             vals[pos[dst]].close()
             live = live - _value_bytes(plan, dst)
         res.ops_executed = res.ops_executed + 1
+
+
+def _record_failure(res: ExecResult, err: TensorError) -> None:
+    res.error.code = err.code
+    res.error.detail = err.detail
+    res.error.safe_message = err.safe_message
+    res.status = "FAILED"
+
+
+def _run_job(plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[TensorDesc], arena: Arena,
+             res: ExecResult, sens: str) -> None:
+    # Keep the guard's locals borrowed for DaoMai's strict exception lowering.
+    try:
+        _run_ops(plan, inputs, outputs, arena, res, sens)
+    except TensorError as err:
+        _record_failure(res, err)
+
+
+def _raise_failed(res: ExecResult) -> None:
+    if not res.ok():
+        raise TensorError(res.error.code, res.error.detail, res.error.safe_message)
+
+
+def _check_not_cancelled(cancelled: bool) -> None:
+    if cancelled:
+        raise TensorError("CANCELLED", "request.cancel", "request cancelled before submit")
 
 
 class CpuReferenceBackend:
@@ -219,14 +249,15 @@ class CpuReferenceBackend:
         """Return the peak temp workspace in logical bytes (see estimate_temp_bytes)."""
         return estimate_temp_bytes(plan)
 
-    def submit(self, plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[TensorDesc]) -> ExecResult:
+    def submit(self, plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[TensorDesc],
+               cancelled: bool = False) -> ExecResult:
         """Run the plan now, in op order, on this thread; return a result whose fence is signaled.
 
-        Binding errors raise before any allocation. A host allocation failure
-        while running (NO_CAPACITY from mem.alloc) raises TensorError and leaves
-        the job arena open, so the bound tensors keep a live view; this is a known
-        gap until the ARM try/except compiler gap is fixed. status is COMPLETED on
-        return; FAILED and error are reserved for that future path."""
+        Cancellation is sampled on entry. Once accepted, the plan runs on the
+        calling thread without an interruption point. Binding errors raise before
+        any allocation. Execution failures release the arena and retire the
+        fence before propagating. Outputs written by prior ops remain modified."""
+        _check_not_cancelled(cancelled)
         self.validate(plan, inputs, outputs)
         self.submitted = self.submitted + 1
         _jobs[0] = _jobs[0] + 1
@@ -240,18 +271,10 @@ class CpuReferenceBackend:
             if t.buffer().sensitivity == "request_scoped":
                 sens = "request_scoped"
         arena: Arena = Arena(job_id)
-        vals: list[TensorDesc] = []
-        pos: list[int] = []
-        for v in range(plan.value_count()):
-            pos.append(-1)
-        # No try/except here: with one, DaoMai 0.2.36 fails the ARM64/ARMv7 build of
-        # this function ("value is undefined", F02 report). validate() pre-checks
-        # everything a kernel can reject, so only a host allocation failure
-        # (NO_CAPACITY) can still raise mid-run; it propagates to the caller and the
-        # job arena is then left open (documented gap).
-        _run_ops(plan, inputs, outputs, arena, vals, pos, res, sens)
+        _run_job(plan, inputs, outputs, arena, res, sens)
         arena.close()
         fence_complete(fv)
+        _raise_failed(res)
         return res
 
     def probe(self, ev: ProbeEvidence) -> BackendDesc:

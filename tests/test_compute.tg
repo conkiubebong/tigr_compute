@@ -8,6 +8,7 @@ from compute import Claim, Measurement, ProbeEvidence, validate_claim, claim_fro
 from compute import BackendDesc, contract_dispatchable, kernel_ready
 from compute import ExecutionPlan, PlanLimits, Fence, pending_fences
 from compute import CpuReferenceBackend, ExecResult, CPU_BACKEND_ID, estimate_temp_bytes, Dispatcher
+from compute._plan import dtype_code
 
 passed: list[int] = [0]
 failed: list[int] = [0]
@@ -74,9 +75,9 @@ def shape2(n: int, m: int) -> list[int]:
 # try/except lives in these helpers: --strict rejects try in a function that owns
 # values bound in loops (E0390), and every parameter here is borrowed.
 def submit_err(name: str, be: CpuReferenceBackend, p: ExecutionPlan, ins: list[TensorDesc],
-               outs: list[TensorDesc], code: str, detail: str) -> None:
+               outs: list[TensorDesc], code: str, detail: str, cancelled: bool = False) -> None:
     try:
-        r: ExecResult = be.submit(p, ins, outs)
+        r: ExecResult = be.submit(p, ins, outs, cancelled)
         no_error(name + " " + r.status)
     except TensorError as e:
         check_err(name, e, code, detail)
@@ -406,6 +407,44 @@ def test_binding_errors() -> None:
     wrong2[0].close()
 
 
+def test_incomplete_submit() -> None:
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    p: ExecutionPlan = ExecutionPlan("plan.incomplete", PlanLimits())
+    s: list[int] = shape1(2)
+    vi: int = p.declare_input("f32", s)
+    vo: int = p.declare_output("f32", s)
+    p.store(vi, vo)
+    temp: int = p.full("f32", s, 1.0)
+    p.sum(temp)
+    p.seal()
+    ins: list[TensorDesc] = []
+    outs: list[TensorDesc] = []
+    ins.append(tensor_empty("f32", s, "job.test"))
+    outs.append(tensor_empty("f32", s, "job.test"))
+    values: list[float] = [4.0, 9.0]
+    zeros: list[float] = [0.0, 0.0]
+    from_list_f(ins[0], values)
+    before_tensors: int = live_tensor_count()
+    before_buffers: int = live_buffer_count()
+    submit_err("cancelled before submit", be, p, ins, outs, "CANCELLED", "request.cancel", True)
+    check("cancelled submit does not count", be.submitted == 0)
+    check("cancelled submit did not write output", floats_eq(to_list_f(outs[0]), zeros))
+    check("cancelled submit leaves no pending fences", pending_fences() == 0)
+
+    # Inject a kernel failure after borrowing both bindings, writing the first
+    # output and allocating a temporary, without forcing host memory exhaustion.
+    p.v_dtype[temp] = dtype_code("i32")
+    submit_err("failure after temp allocation", be, p, ins, outs, "UNSUPPORTED", "op.dtype")
+    check("failure retired its fence", pending_fences() == 0)
+    check("failure released temporary and borrowed views", live_tensor_count() == before_tensors and live_buffer_count() == before_buffers)
+    check("failure leaves earlier writes visible", floats_eq(to_list_f(outs[0]), values))
+    p.v_dtype[temp] = dtype_code("f32")
+    r: ExecResult = be.submit(p, ins, outs)
+    check("submit can retry with the same bindings", r.ok() and r.fence.signaled())
+    ins[0].close()
+    outs[0].close()
+
+
 # ---- capability and dispatch -----------------------------------------
 def fixture_gpu() -> BackendDesc:
     # Test fixture only: a descriptor with made-up VERIFIED claims, used to prove
@@ -525,6 +564,7 @@ def main() -> None:
     test_main_plan()
     test_strided_f32()
     test_binding_errors()
+    test_incomplete_submit()
     test_capability(sha, commit)
     print("compute tests: passed", passed[0], "failed", failed[0])
     if failed[0] > 0:

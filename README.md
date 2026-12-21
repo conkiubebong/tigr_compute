@@ -9,7 +9,11 @@ TANN contract v1 (`TigrAI/contracts/v1/tensor-backend.md` §5, `capability.md`,
   (`max_ops`, `max_depth`, `max_concurrency`) is checked before a node is added.
 - `CpuReferenceBackend` (`cpu-scalar-ref`): runs a sealed plan synchronously on one thread
   through tigr_tensor's scalar kernels. Temps are freed after their last use, and bindings
-  are borrowed as views inside a job `Arena`.
+  are borrowed as views inside a job `Arena`. Pass `cancelled=True` as the fourth
+  argument to `submit()` to reject a request before taking bindings or issuing a fence.
+  Once execution starts it runs on the calling thread. A `TensorError` releases the
+  job arena and retires its fence before it reaches the caller. Earlier output writes
+  remain visible if a later op fails.
 - `Fence`: a completion fence. The CPU backend is synchronous, so a fence is already
   signaled when `submit()` returns. There is no asynchronous execution.
 - `BackendDesc` / `Claim` / `Measurement`: `probe()` runs every op on hand-derived vectors.
@@ -74,8 +78,19 @@ def main() -> None:
 main()
 ```
 
-Run the tests from this directory with tigr_tensor next to it:
-`powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1`.
+For local testing, use `tigr_tensor` revision `01f3e3e64c05183d729beeefa89dfefe73f54f2a`.
+Run the interpreter, strict Windows native and leak gates with the compiler checkout
+that matches the installed DaoMai:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -RuntimeRoot ../Tigr/compiler -SkipArm
+```
+
+DaoMai 0.2.36 rejects the guarded execution call during Android ARM64 and ARMv7
+code generation (`_cpu._run_job: ARM64 value is undefined` and `ARMv7 value is
+undefined`). Omitting `-SkipArm` exercises those build gates. Linux x64 native
+execution on Debian WSL passes the functional suite, while the probe remains
+`NOT_PROBED` there because `sys.argv` does not deliver the supplied artifact identity.
 
 ## DaoMai 0.2.36 `--strict` constraints this code works around
 
