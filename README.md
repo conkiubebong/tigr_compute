@@ -1,5 +1,14 @@
 # tigr_compute
 
+## Package install
+
+```sh
+daomai install tigr_tensor-0.1.0 tigr_compute-0.1.0
+```
+
+Use DaoMai 0.2.36 for the verified source and native x64 smoke checks. Set
+DAOMAI_GITHUB_AUTH to a GitHub Authorization header for the private packages.
+
 Backend capability, execution plans, a CPU scalar reference backend and dispatch for the
 TANN contract v1 (`TigrAI/contracts/v1/tensor-backend.md` §5, `capability.md`,
 `common.md` §3), built on `tigr_tensor`.
@@ -29,7 +38,7 @@ This package implements no GPU, NPU, SIMD or bulk-float acceleration and claims 
 Dependency direction: `compute → tensor` only. `tigr_tensor` never imports `compute`.
 No type in this package or its imports defines a finalizer.
 
-Status: local preview, not released. Import name: `compute`.
+Import name: `compute`.
 
 ## Example
 
