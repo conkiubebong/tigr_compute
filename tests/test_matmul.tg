@@ -1,0 +1,149 @@
+# Conformance tests for compute._matmul (B01, TigrClusterAI). Expected values are hand-derived.
+#   daomai run --path . --path ..\tigr_tensor tests/test_matmul.tg
+#   native:  daomai build tests/test_matmul.tg --path . --path ..\tigr_tensor --strict -o out\test_matmul.exe
+import sys
+from tensor import TensorError, TensorDesc, tensor_empty, from_list_f, to_list_f, live_tensor_count, live_buffer_count
+from compute import matmul_tiled
+
+passed: list[int] = [0]
+failed: list[int] = [0]
+
+
+def check(name: str, ok: bool) -> None:
+    if ok:
+        passed[0] = passed[0] + 1
+    else:
+        failed[0] = failed[0] + 1
+        print("FAIL", name)
+
+
+def check_err(name: str, e: TensorError, code: str, detail: str) -> None:
+    ok: bool = e.code == code and e.detail == detail
+    if not ok:
+        print("  got", e.code, e.detail)
+    check(name, ok)
+
+
+def no_error(name: str) -> None:
+    check(name + " (expected an error, none raised)", False)
+
+
+def shape2(r: int, c: int) -> list[int]:
+    out: list[int] = []
+    out.append(r)
+    out.append(c)
+    return out
+
+
+def mat(dtype: str, r: int, c: int, values: list[float]) -> TensorDesc:
+    t: TensorDesc = tensor_empty(dtype, shape2(r, c), "test.matmul")
+    from_list_f(t, values)
+    return t
+
+
+def av6() -> list[float]:
+    # A = [[1,2,3],[4,5,6]]
+    out: list[float] = []
+    out.append(1.0)
+    out.append(2.0)
+    out.append(3.0)
+    out.append(4.0)
+    out.append(5.0)
+    out.append(6.0)
+    return out
+
+
+def bv6() -> list[float]:
+    # B = [[7,8],[9,10],[11,12]]
+    out: list[float] = []
+    out.append(7.0)
+    out.append(8.0)
+    out.append(9.0)
+    out.append(10.0)
+    out.append(11.0)
+    out.append(12.0)
+    return out
+
+
+def check_2x2(name: str, out: TensorDesc, w00: float, w01: float, w10: float, w11: float) -> None:
+    got: list[float] = to_list_f(out)
+    want: list[float] = []
+    want.append(w00)
+    want.append(w01)
+    want.append(w10)
+    want.append(w11)
+    ok: bool = len(got) == 4
+    if ok:
+        for i in range(4):
+            if got[i] != want[i]:
+                ok = False
+        if not ok:
+            print("  got", got[0], got[1], got[2], got[3])
+    else:
+        print("  got len", len(got))
+    check(name, ok)
+
+
+def run_2x3_times_3x2(dtype: str, tile_k: int) -> None:
+    a: TensorDesc = mat(dtype, 2, 3, av6())
+    b: TensorDesc = mat(dtype, 3, 2, bv6())
+    out: TensorDesc = tensor_empty(dtype, shape2(2, 2), "test.matmul")
+    matmul_tiled(a, b, out, tile_k)
+    # [[1*7+2*9+3*11, 1*8+2*10+3*12], [4*7+5*9+6*11, 4*8+5*10+6*12]] = [[58,64],[139,154]]
+    check_2x2(dtype + " 2x3*3x2 tile_k=" + str(tile_k), out, 58.0, 64.0, 139.0, 154.0)
+    a.close()
+    b.close()
+    out.close()
+
+
+# try/except lives only in this helper (--strict rejects try in a function
+# that owns values bound in loops, E0390); every parameter here is borrowed.
+def matmul_err(name: str, a: TensorDesc, b: TensorDesc, out: TensorDesc, code: str, detail: str) -> None:
+    try:
+        matmul_tiled(a, b, out)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def two_two(v0: float, v1: float, v2: float, v3: float) -> list[float]:
+    out: list[float] = []
+    out.append(v0)
+    out.append(v1)
+    out.append(v2)
+    out.append(v3)
+    return out
+
+
+def run_shape_errors() -> None:
+    a: TensorDesc = mat("f64", 2, 3, av6())
+    b: TensorDesc = mat("f64", 3, 2, bv6())
+    bad_out: TensorDesc = tensor_empty("f64", shape2(2, 3), "test.matmul")
+    matmul_err("out shape mismatch rejected", a, b, bad_out, "INVALID_INPUT", "shape.mismatch")
+    bad_out.close()
+    bad_b: TensorDesc = mat("f64", 2, 2, two_two(1.0, 2.0, 3.0, 4.0))
+    good_out: TensorDesc = tensor_empty("f64", shape2(2, 2), "test.matmul")
+    matmul_err("inner dim mismatch rejected", a, bad_b, good_out, "INVALID_INPUT", "shape.mismatch")
+    bad_b.close()
+    bad_dtype: TensorDesc = mat("f32", 3, 2, bv6())
+    matmul_err("dtype mismatch rejected", a, bad_dtype, good_out, "INVALID_INPUT", "dtype.mismatch")
+    bad_dtype.close()
+    good_out.close()
+    a.close()
+    b.close()
+
+
+def main() -> None:
+    run_2x3_times_3x2("f64", 64)
+    run_2x3_times_3x2("f64", 1)
+    run_2x3_times_3x2("f64", 2)
+    run_2x3_times_3x2("f32", 2)
+    run_shape_errors()
+    check("no leaked tensors", live_tensor_count() == 0)
+    check("no leaked buffers", live_buffer_count() == 0)
+    print("matmul tests: passed", passed[0], "failed", failed[0])
+    if failed[0] > 0:
+        sys.exit(1)
+
+
+main()

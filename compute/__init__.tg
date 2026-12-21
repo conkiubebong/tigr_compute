@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+﻿# SPDX-License-Identifier: MIT OR Apache-2.0
 """Backend capability, execution plans, a CPU scalar reference backend and dispatch
 for TANN contract v1, on top of tigr_tensor. Depends on tensor; tensor never
 imports compute. No GPU or SIMD acceleration is implemented or claimed. NPU is
@@ -10,3 +10,4 @@ from ._fence import Fence, pending_fences
 from ._cpu import CpuReferenceBackend, ExecResult, ErrorInfo, CPU_BACKEND_ID, estimate_temp_bytes
 from ._dispatch import Dispatcher
 from ._npu import NPU_BACKEND_ID, NPU_UNAVAILABLE_REASON, probe_npu
+from ._matmul import matmul_tiled

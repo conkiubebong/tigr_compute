@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Tiled scalar matmul, built only from tigr_tensor's public API (dot,
+slice_view, transpose_view, get_f/set_f). No new tensor-level primitive, no
+SIMD, no GPU/NPU and no compiler change: this is still cpu-scalar-ref-shaped
+work (B01, TigrClusterAI). Tiling blocks the K axis so a later NEON-capable
+backend has a fixed-size inner tile to replace with one fused kernel; on this
+backend it only changes how many dot() calls make up one output element and
+in what order their partial sums are added, not the op count class or the
+result (f64 accumulation throughout, same as dot() and sum_f())."""
+
+from tensor import TensorError, TensorDesc, dot, slice_view, transpose_view, get_f, set_f, dtype_is_float
+
+
+def _check_matmul_shapes(a: TensorDesc, b: TensorDesc, out: TensorDesc, tile_k: int) -> None:
+    # Every raise for matmul_tiled lives here: that function also owns a_row,
+    # reassigned once per outer-loop iteration, and DaoMai 0.2.36 --strict
+    # (E0390) does not support unwinding drops for a raise in a function that
+    # owns a value bound in a loop (drop flags for that are G2, not yet shipped).
+    if len(a.shape) != 2 or len(b.shape) != 2 or len(out.shape) != 2:
+        raise TensorError("INVALID_INPUT", "shape.rank", "matmul needs rank-2 tensors")
+    if a.shape[1] != b.shape[0]:
+        raise TensorError("INVALID_INPUT", "shape.mismatch", "a.cols must equal b.rows")
+    if out.shape[0] != a.shape[0] or out.shape[1] != b.shape[1]:
+        raise TensorError("INVALID_INPUT", "shape.mismatch", "out shape must be [a.rows, b.cols]")
+    if not dtype_is_float(a.dtype):
+        raise TensorError("UNSUPPORTED", "op.dtype", "matmul needs an f32 or f64 tensor")
+    if a.dtype != b.dtype or a.dtype != out.dtype:
+        raise TensorError("INVALID_INPUT", "dtype.mismatch", "a, b and out must share one dtype")
+    if tile_k < 1:
+        raise TensorError("INVALID_INPUT", "plan.value", "tile_k must be >= 1")
+
+
+def matmul_tiled(a: TensorDesc, b: TensorDesc, out: TensorDesc, tile_k: int = 64) -> None:
+    """out[i,j] = sum_k a[i,k] * b[k,j], accumulated in blocks of tile_k.
+
+    a is [M,K], b is [K,N], out is [M,N], all one float dtype. Every partial
+    product still runs through tigr_tensor's dot() kernel (f64 accumulation,
+    row-major order); this function only walks M*N output cells and, for
+    each, K in chunks of tile_k. Read-only views are opened and closed per
+    inner iteration so no view accumulates across the loop (ADR 0004:
+    liveness is tigr_tensor's registry, not cached here)."""
+    _check_matmul_shapes(a, b, out, tile_k)
+    axes: list[int] = []
+    axes.append(1)
+    axes.append(0)
+    m: int = a.shape[0]
+    k_dim: int = a.shape[1]
+    n: int = b.shape[1]
+    for i in range(m):
+        a_row: TensorDesc = slice_view(a, 0, i, i + 1)
+        for j in range(n):
+            b_col: TensorDesc = slice_view(b, 1, j, j + 1)
+            b_col_t: TensorDesc = transpose_view(b_col, axes)
+            acc: float = 0.0
+            k: int = 0
+            while k < k_dim:
+                k_end: int = k + tile_k
+                if k_end > k_dim:
+                    k_end = k_dim
+                a_tile: TensorDesc = slice_view(a_row, 1, k, k_end)
+                b_tile: TensorDesc = slice_view(b_col_t, 1, k, k_end)
+                acc = acc + dot(a_tile, b_tile)
+                a_tile.close()
+                b_tile.close()
+                k = k_end
+            idx: list[int] = []
+            idx.append(i)
+            idx.append(j)
+            set_f(out, idx, acc)
+            b_col_t.close()
+            b_col.close()
+        a_row.close()
