@@ -83,12 +83,11 @@ Run the interpreter, strict Windows native and leak gates with the compiler chec
 that matches the installed DaoMai:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -RuntimeRoot ../Tigr/compiler -SkipArm
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -RuntimeRoot ../Tigr/compiler
 ```
 
-DaoMai 0.2.36 rejects the guarded execution call during Android ARM64 and ARMv7
-code generation (`_cpu._run_job: ARM64 value is undefined` and `ARMv7 value is
-undefined`). Omitting `-SkipArm` exercises those build gates. Linux x64 native
+The runner also builds the Android ARM64 and ARMv7 test executables. Those gates
+are build-only until the binaries are executed on devices. Linux x64 native
 execution on Debian WSL passes the functional suite, while the probe remains
 `NOT_PROBED` there because `sys.argv` does not deliver the supplied artifact identity.
 

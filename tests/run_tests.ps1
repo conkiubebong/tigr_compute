@@ -6,8 +6,7 @@ param(
     [string]$Daomai = 'daomai',
     [string]$Tensor = '',
     [string]$RuntimeRoot = '',
-    [string]$Commit = 'bbda5f51114ddeaa243a00de9cf9b83ccb71ca17',
-    [switch]$SkipArm
+    [string]$Commit = 'bbda5f51114ddeaa243a00de9cf9b83ccb71ca17'
 )
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -53,14 +52,10 @@ foreach ($n in 10, 1000) {
 }
 Check 'leak gate (live blocks equal for 10 and 1000 rounds, probe path included)' ($live[0] -ge 0 -and $live[0] -eq $live[1])
 
-if ($SkipArm) {
-    Write-Host 'NOT RUN: Android ARM build gates (-SkipArm)'
-} else {
-    foreach ($target in 'android-arm64', 'android-armv7') {
-        foreach ($entry in 'test_compute', 'leak_driver') {
-            & $Daomai build "tests/$entry.tg" @paths --strict --no-cache --target $target -o "$out\$entry-$target" | Out-Host
-            Check "ARM-BUILD-GATE $entry $target" ($LASTEXITCODE -eq 0)
-        }
+foreach ($target in 'android-arm64', 'android-armv7') {
+    foreach ($entry in 'test_compute', 'leak_driver') {
+        & $Daomai build "tests/$entry.tg" @paths --strict --no-cache --target $target -o "$out\$entry-$target" | Out-Host
+        Check "ARM-BUILD-GATE $entry $target" ($LASTEXITCODE -eq 0)
     }
 }
 
