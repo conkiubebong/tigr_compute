@@ -4,14 +4,34 @@
   "summary": "Contract-v1 BackendDesc/Claim probing, op-DAG execution plans and a cpu-scalar-ref backend over tigr_tensor kernels; no GPU/NPU/SIMD acceleration.",
   "domain": "math-data",
   "use_when": "Run small tensor op plans on the CPU reference backend and report measured backend capability claims.",
-  "keywords": ["compute", "backend", "dispatch", "execution-plan", "capability", "claim", "fence", "cpu"],
-  "latest": "",
-  "versions": {},
+  "keywords": [
+    "compute",
+    "backend",
+    "dispatch",
+    "execution-plan",
+    "capability",
+    "claim",
+    "fence",
+    "cpu"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_compute/releases/download/v0.1.0/tigr_compute-v0.1.0.zip",
+      "sha256": "c93e487d00cc47df03b5c51403a30f9b667b10a89d6bccce8c629eb839689d75",
+      "date": "2026-12-21",
+      "dependencies": {
+        "tigr_tensor": "v0.1.0"
+      },
+      "toolchain": "DaoMai 0.2.36",
+      "baseline_commit": "b13ec6f401e4e75c2c034d97be1b844316a8a515"
+    }
+  },
   "imports": [
     "compute"
   ],
-  "dependencies": [
-    "tigr_tensor"
-  ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
