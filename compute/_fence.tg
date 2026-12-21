@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Completion fences for the CPU reference backend.
+
+The CPU reference backend is synchronous and single-threaded: submit()
+runs every op before it returns, so a fence is already signaled when the
+caller first sees it. There is no queue, no worker thread and nothing to
+wait for. The fence exists so callers use the same submit -> fence -> wait
+shape that an asynchronous backend will need, and so pending_fences() can
+honestly report 0 when an owner checks before close (tensor-backend.md
+section 4.2: close with pending fences is RESOURCE_BUSY).
+
+As with tensors (ADR 0004), live fence state is in a module registry and a
+Fence is a snapshot; signaled() always re-reads the registry."""
+
+from tensor import TensorError
+
+_issued: list[int] = [0]
+_completed: list[int] = [0]
+
+
+def fence_issue() -> int:
+    """Reserve the next fence value (monotonic, never reused in this process)."""
+    _issued[0] = _issued[0] + 1
+    return _issued[0]
+
+
+def fence_complete(value: int) -> None:
+    """Mark every fence up to value complete. Values complete in issue order."""
+    if value > _completed[0]:
+        _completed[0] = value
+
+
+def pending_fences() -> int:
+    """Return issued minus completed fences. Always 0 after a synchronous submit returns."""
+    return _issued[0] - _completed[0]
+
+
+class Fence:
+    """Snapshot of one completion fence."""
+
+    fence_id: str
+    value: int
+    backend_id: str
+
+    def __init__(self, value: int, backend_id: str) -> None:
+        self.value = value
+        self.backend_id = backend_id
+        self.fence_id = "fence." + backend_id + "." + str(value)
+
+    def signaled(self) -> bool:
+        """Return True once the registry shows this fence complete."""
+        return _completed[0] >= self.value
+
+    def wait(self) -> None:
+        """Return when the fence is signaled. On the synchronous CPU backend it never
+        blocks; an unsignaled fence here is an invariant violation (INTERNAL)."""
+        if not self.signaled():
+            raise TensorError("INTERNAL", "fence.unsignaled", "synchronous backend left a fence unsignaled")

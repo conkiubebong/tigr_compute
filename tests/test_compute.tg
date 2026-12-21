@@ -1,0 +1,534 @@
+# Conformance tests for compute (tigr_compute). Expected values are hand-derived.
+#   daomai run --path . --path ..\tigr_tensor tests/test_compute.tg
+#   native:  test_compute.exe <artifact_sha256> <compiler_commit>   (the harness hashes the exe first)
+import sys
+from tensor import TensorError, TensorDesc, tensor_empty, transpose_view, from_list_f, to_list_f, from_list_i
+from tensor import live_tensor_count, live_buffer_count
+from compute import Claim, Measurement, ProbeEvidence, validate_claim, claim_from_probe
+from compute import BackendDesc, contract_dispatchable, kernel_ready
+from compute import ExecutionPlan, PlanLimits, Fence, pending_fences
+from compute import CpuReferenceBackend, ExecResult, CPU_BACKEND_ID, estimate_temp_bytes, Dispatcher
+
+passed: list[int] = [0]
+failed: list[int] = [0]
+
+
+def check(name: str, ok: bool) -> None:
+    if ok:
+        passed[0] = passed[0] + 1
+    else:
+        failed[0] = failed[0] + 1
+        print("FAIL", name)
+
+
+def check_err(name: str, e: TensorError, code: str, detail: str) -> None:
+    ok: bool = e.code == code and e.detail == detail
+    if not ok:
+        print("  got", e.code, e.detail)
+    check(name, ok)
+
+
+def no_error(name: str) -> None:
+    check(name + " (expected an error, none raised)", False)
+
+
+def floats_eq(a: list[float], b: list[float]) -> bool:
+    if len(a) != len(b):
+        return False
+    for i in range(len(a)):
+        if a[i] != b[i]:
+            return False
+    return True
+
+
+def contains(s: str, sub: str) -> bool:
+    n: int = len(sub)
+    for i in range(len(s) - n + 1):
+        if s[i:i + n] == sub:
+            return True
+    return False
+
+
+def vec(a: float, b: float, c: float, d: float) -> list[float]:
+    out: list[float] = []
+    out.append(a)
+    out.append(b)
+    out.append(c)
+    out.append(d)
+    return out
+
+
+def shape1(n: int) -> list[int]:
+    s: list[int] = []
+    s.append(n)
+    return s
+
+
+def shape2(n: int, m: int) -> list[int]:
+    s: list[int] = []
+    s.append(n)
+    s.append(m)
+    return s
+
+
+# try/except lives in these helpers: --strict rejects try in a function that owns
+# values bound in loops (E0390), and every parameter here is borrowed.
+def submit_err(name: str, be: CpuReferenceBackend, p: ExecutionPlan, ins: list[TensorDesc],
+               outs: list[TensorDesc], code: str, detail: str) -> None:
+    try:
+        r: ExecResult = be.submit(p, ins, outs)
+        no_error(name + " " + r.status)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def select_err(name: str, d: Dispatcher, p: ExecutionPlan, eligible: bool, code: str, detail: str) -> None:
+    try:
+        d.select(p, eligible)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def dispatch_err(name: str, d: Dispatcher, p: ExecutionPlan, ins: list[TensorDesc], outs: list[TensorDesc],
+                 code: str, detail: str) -> None:
+    try:
+        r: ExecResult = d.dispatch(p, ins, outs, False)
+        no_error(name + " " + r.status)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+def register_err(name: str, d: Dispatcher, b: BackendDesc, code: str, detail: str) -> None:
+    try:
+        d.register(b)
+        no_error(name)
+    except TensorError as e:
+        check_err(name, e, code, detail)
+
+
+# ---- claims -----------------------------------------------------------
+def test_claims() -> None:
+    try:
+        validate_claim(Claim("VERIFIED", "probe", "ev#x", "", "abc"))
+        no_error("verified without sha")
+    except TensorError as e:
+        check_err("verified needs artifact_sha256", e, "MALFORMED", "claim.no_evidence")
+    try:
+        validate_claim(Claim("VERIFIED", "config", "ev#x", "aa", "abc"))
+        no_error("verified from config")
+    except TensorError as e2:
+        check_err("verified needs source probe", e2, "MALFORMED", "claim.source")
+    try:
+        validate_claim(Claim("BLOCKED", "probe", "ev#x"))
+        no_error("blocked without blocker")
+    except TensorError as e3:
+        check_err("blocked needs blocker", e3, "MALFORMED", "claim.no_evidence")
+    try:
+        validate_claim(Claim("ENABLED", "probe"))
+        no_error("unknown status")
+    except TensorError as e4:
+        check_err("unknown status", e4, "MALFORMED", "claim.status")
+    try:
+        validate_claim(Claim("FAILED", "probe", "ev#x"))
+        no_error("failed without commit")
+    except TensorError as e5:
+        check_err("failed needs compiler_commit", e5, "MALFORMED", "claim.no_evidence")
+    validate_claim(Claim("NOT_PROBED", "probe"))
+    validate_claim(Claim("BLOCKED", "probe", "ev#x", "", "", "compiler-gap:arm64-finalizer"))
+    check("well-formed claims accepted", True)
+    no_ev: ProbeEvidence = ProbeEvidence("", "", "")
+    with_ev: ProbeEvidence = ProbeEvidence("ab12", "c0ffee", "ev#cpu")
+    check("pass without artifact is NOT_PROBED", claim_from_probe(True, no_ev).status == "NOT_PROBED")
+    check("pass with artifact is VERIFIED", claim_from_probe(True, with_ev).status == "VERIFIED")
+    check("fail with commit is FAILED", claim_from_probe(False, with_ev).status == "FAILED")
+    check("fail without commit is NOT_PROBED", claim_from_probe(False, no_ev).status == "NOT_PROBED")
+    vc: Claim = claim_from_probe(True, with_ev)
+    validate_claim(vc)
+    check("claim json", vc.to_json() == "{\"status\":\"VERIFIED\",\"source\":\"probe\",\"evidence_ref\":\"ev#cpu\",\"artifact_sha256\":\"ab12\",\"compiler_commit\":\"c0ffee\"}")
+    m: Measurement = Measurement("UNKNOWN", "bytes")
+    check("unknown measurement json", m.to_json() == "{\"status\":\"UNKNOWN\",\"unit\":\"bytes\"}")
+
+
+# ---- plan builder -----------------------------------------------------
+def test_plan_builder() -> None:
+    try:
+        PlanLimits(0, 4, 1)
+        no_error("limits 0")
+    except TensorError as e:
+        check_err("max_ops 0 rejected", e, "INVALID_INPUT", "plan.limits")
+    try:
+        PlanLimits(5000, 4, 1)
+        no_error("limits 5000")
+    except TensorError as e1:
+        check_err("max_ops above hard cap rejected", e1, "INVALID_INPUT", "plan.limits")
+    p: ExecutionPlan = ExecutionPlan("plan.small", PlanLimits(3, 2, 1))
+    a: int = p.declare_input("f64", shape1(4))
+    b: int = p.declare_input("f64", shape1(4))
+    t1: int = p.add(a, b)
+    t2: int = p.mul(t1, b)
+    check("depth 2", p.depth() == 2)
+    try:
+        p.add(t2, a)
+        no_error("depth 3")
+    except TensorError as e2:
+        check_err("max_depth enforced", e2, "OVERFLOW", "plan.depth")
+    check("rejected node not added", p.op_count() == 2)
+    p.sum(a)
+    try:
+        p.sum(b)
+        no_error("op 4")
+    except TensorError as e3:
+        check_err("max_ops enforced", e3, "OVERFLOW", "plan.ops")
+    check("op count 3", p.op_count() == 3)
+
+    q: ExecutionPlan = ExecutionPlan("plan.rules", PlanLimits())
+    x: int = q.declare_input("f64", shape1(4))
+    y: int = q.declare_input("f32", shape1(4))
+    z: int = q.declare_input("f64", shape1(3))
+    w: int = q.declare_input("i32", shape1(4))
+    o: int = q.declare_output("f64", shape1(4))
+    try:
+        q.add(x, y)
+        no_error("dtype mismatch")
+    except TensorError as e4:
+        check_err("dtype mismatch", e4, "INVALID_INPUT", "dtype.mismatch")
+    try:
+        q.mul(x, z)
+        no_error("shape mismatch")
+    except TensorError as e5:
+        check_err("shape mismatch", e5, "INVALID_INPUT", "shape.mismatch")
+    try:
+        q.add(w, w)
+        no_error("int add")
+    except TensorError as e6:
+        check_err("int add unsupported", e6, "UNSUPPORTED", "op.dtype")
+    try:
+        q.add(o, x)
+        no_error("read unwritten output")
+    except TensorError as e7:
+        check_err("output read before written", e7, "INVALID_INPUT", "plan.undefined_value")
+    s: int = q.sum(x)
+    try:
+        q.add(s, x)
+        no_error("scalar operand")
+    except TensorError as e8:
+        check_err("scalar operand rejected", e8, "INVALID_INPUT", "plan.operand_kind")
+    try:
+        q.store(x, x)
+        no_error("store to input")
+    except TensorError as e9:
+        check_err("store target must be output", e9, "INVALID_INPUT", "plan.store_target")
+    try:
+        q.declare_input("f16", shape1(4))
+        no_error("f16 input")
+    except TensorError as e10:
+        check_err("reserved dtype rejected", e10, "UNSUPPORTED", "dtype.f16_unverified")
+    try:
+        q.declare_input("f64", shape1(0))
+        no_error("zero dim")
+    except TensorError as e11:
+        check_err("zero dim rejected", e11, "INVALID_INPUT", "shape.dim")
+    try:
+        q.seal()
+        no_error("unwritten output")
+    except TensorError as e12:
+        check_err("seal needs every output written", e12, "INVALID_INPUT", "plan.output_unwritten")
+    q.store(x, o)
+    try:
+        q.store(x, o)
+        no_error("rewrite output")
+    except TensorError as e13:
+        check_err("output written once", e13, "INVALID_INPUT", "plan.output_rewritten")
+    q.seal()
+    try:
+        q.sum(x)
+        no_error("sealed")
+    except TensorError as e14:
+        check_err("sealed plan rejects ops", e14, "INVALID_INPUT", "plan.sealed")
+    check("store after read of output ok", q.op_count() == 2)
+
+
+# ---- execution --------------------------------------------------------
+def make_main_plan() -> ExecutionPlan:
+    # u = (a + b) * c ; out <- u ; s0 = sum(u) ; s1 = dot(u, c)
+    p: ExecutionPlan = ExecutionPlan("plan.main", PlanLimits())
+    a: int = p.declare_input("f64", shape1(4))
+    b: int = p.declare_input("f64", shape1(4))
+    c: int = p.declare_input("f64", shape1(4))
+    out: int = p.declare_output("f64", shape1(4))
+    t: int = p.add(a, b)
+    u: int = p.mul(t, c)
+    p.store(u, out)
+    p.sum(u)
+    p.dot(u, c)
+    p.seal()
+    return p
+
+
+def test_main_plan() -> None:
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    p: ExecutionPlan = make_main_plan()
+    check("main plan ops", p.op_count() == 5)
+    check("main plan depth", p.depth() == 3)
+    check("estimate 64 bytes", be.estimate(p) == 64)
+    lt: int = live_tensor_count()
+    lb: int = live_buffer_count()
+    ins: list[TensorDesc] = []
+    outs: list[TensorDesc] = []
+    for i in range(3):
+        ins.append(tensor_empty("f64", shape1(4), "job.test"))
+    outs.append(tensor_empty("f64", shape1(4), "job.test"))
+    from_list_f(ins[0], vec(1.0, 2.0, 3.0, 4.0))
+    from_list_f(ins[1], vec(0.5, 0.5, 0.5, 0.5))
+    from_list_f(ins[2], vec(2.0, -1.0, 0.5, 4.0))
+    r: ExecResult = be.submit(p, ins, outs)
+    check("main completed", r.ok())
+    check("main backend id", r.backend_id == "cpu-scalar-ref")
+    check("main ops executed", r.ops_executed == 5)
+    check("main output (a+b)*c", floats_eq(to_list_f(outs[0]), vec(3.0, -2.5, 1.75, 18.0)))
+    check("main sum 20.25", r.scalars[0] == 20.25)
+    check("main dot 81.375", r.scalars[1] == 81.375)
+    check("main peak temp bytes = estimate", r.peak_temp_bytes == 64)
+    check("fence signaled", r.fence.signaled())
+    r.fence.wait()
+    check("no pending fences", pending_fences() == 0)
+    check("inputs carry no leftover views", ins[0].live_views() == 0 and outs[0].live_views() == 0)
+    check("temps released", live_tensor_count() == lt + 4 and live_buffer_count() == lb + 4)
+    # Reuse the same plan with new input values.
+    from_list_f(ins[0], vec(-1.0, 0.0, 1.0, 2.0))
+    r2: ExecResult = be.submit(p, ins, outs)
+    check("reuse completed", r2.ok())
+    check("reuse output", floats_eq(to_list_f(outs[0]), vec(-1.0, -0.5, 0.75, 10.0)))
+    check("reuse sum", r2.scalars[0] == 9.25)
+    check("reuse dot", r2.scalars[1] == 38.875)
+    check("fence values increase", r2.fence.value > r.fence.value)
+    check("two submits counted", be.submitted == 2)
+    for t in ins:
+        t.close()
+    for t2 in outs:
+        t2.close()
+    check("all closed", live_tensor_count() == lt and live_buffer_count() == lb)
+
+
+def test_strided_f32() -> None:
+    # A is 3x2 [[1,2],[3,4],[5,6]], viewed transposed as 2x3 [[1,3,5],[2,4,6]].
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    p: ExecutionPlan = ExecutionPlan("plan.f32", PlanLimits())
+    a: int = p.declare_input("f32", shape2(2, 3))
+    b: int = p.declare_input("f32", shape2(2, 3))
+    c: int = p.declare_input("f32", shape2(2, 3))
+    o: int = p.declare_output("f32", shape2(2, 3))
+    t: int = p.add(a, b)
+    u: int = p.mul(t, c)
+    p.store(u, o)
+    p.sum(u)
+    p.seal()
+    base: TensorDesc = tensor_empty("f32", shape2(3, 2), "job.test")
+    av: list[float] = []
+    for i in range(6):
+        av.append(float(i + 1))
+    from_list_f(base, av)
+    axes: list[int] = []
+    axes.append(1)
+    axes.append(0)
+    ins: list[TensorDesc] = []
+    outs: list[TensorDesc] = []
+    ins.append(transpose_view(base, axes))
+    ins.append(tensor_empty("f32", shape2(2, 3), "job.test"))
+    ins.append(tensor_empty("f32", shape2(2, 3), "job.test"))
+    outs.append(tensor_empty("f32", shape2(2, 3), "job.test"))
+    ones: list[float] = []
+    cv: list[float] = []
+    for i in range(6):
+        ones.append(1.0)
+        if i < 3:
+            cv.append(2.0)
+        else:
+            cv.append(3.0)
+    from_list_f(ins[1], ones)
+    from_list_f(ins[2], cv)
+    check("strided input layout", ins[0].layout == "strided")
+    r: ExecResult = be.submit(p, ins, outs)
+    check("f32 strided completed", r.ok())
+    want: list[float] = []
+    want.append(4.0)
+    want.append(8.0)
+    want.append(12.0)
+    want.append(9.0)
+    want.append(15.0)
+    want.append(21.0)
+    check("f32 (A^T+1)*C", floats_eq(to_list_f(outs[0]), want))
+    check("f32 sum 69", r.scalars[0] == 69.0)
+    for x in ins:
+        x.close()
+    for y in outs:
+        y.close()
+    base.close()
+
+
+def test_binding_errors() -> None:
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    p: ExecutionPlan = make_main_plan()
+    ins: list[TensorDesc] = []
+    outs: list[TensorDesc] = []
+    for i in range(3):
+        ins.append(tensor_empty("f64", shape1(4), "job.test"))
+    outs.append(tensor_empty("f64", shape1(4), "job.test"))
+    few: list[TensorDesc] = []
+    submit_err("binding count", be, p, few, outs, "INVALID_INPUT", "plan.binding_count")
+    unsealed: ExecutionPlan = ExecutionPlan("plan.open", PlanLimits())
+    submit_err("unsealed plan", be, unsealed, ins, outs, "INVALID_INPUT", "plan.unsealed")
+    wrong: list[TensorDesc] = []
+    wrong.append(tensor_empty("f32", shape1(4), "job.test"))
+    submit_err("binding dtype", be, p, ins, wrong, "INVALID_INPUT", "plan.binding_dtype")
+    wrong2: list[TensorDesc] = []
+    wrong2.append(tensor_empty("f64", shape1(5), "job.test"))
+    submit_err("binding shape", be, p, ins, wrong2, "INVALID_INPUT", "plan.binding_shape")
+    ro: list[TensorDesc] = []
+    ro.append(transpose_view(outs[0], shape1(0)))
+    submit_err("read-only output", be, p, ins, ro, "INVALID_INPUT", "tensor.read_only")
+    ro[0].close()
+    # Output aliasing an input: bind ins[0] also as the output through a rw view.
+    alias: list[TensorDesc] = []
+    alias.append(transpose_view(ins[0], shape1(0), True))
+    submit_err("output overlaps input", be, p, ins, alias, "INVALID_INPUT", "plan.io_alias")
+    alias[0].close()
+    ins[1].close()
+    submit_err("closed input (registry re-check)", be, p, ins, outs, "RESOURCE_CLOSED", "tensor.closed")
+    check("no submit counted on binding errors", be.submitted == 0)
+    check("no fences left pending", pending_fences() == 0)
+    for t in ins:
+        t.close()
+    for t2 in outs:
+        t2.close()
+    wrong[0].close()
+    wrong2[0].close()
+
+
+# ---- capability and dispatch -----------------------------------------
+def fixture_gpu() -> BackendDesc:
+    # Test fixture only: a descriptor with made-up VERIFIED claims, used to prove
+    # that a descriptor without an executor is never run (no fake acceleration).
+    fx: str = "test-fixture-not-evidence"
+    d: BackendDesc = BackendDesc("gpu-fixture", "gpu", "vulkan", False, "fixture",
+                                 Claim("VERIFIED", "probe", fx, "00", fx), Claim("VERIFIED", "probe", fx, "00", fx),
+                                 Claim("NOT_PROBED", "probe"), Claim("NOT_PROBED", "probe"),
+                                 Measurement("UNKNOWN", "bytes"), Claim("NOT_PROBED", "probe"))
+    ops: list[str] = "add mul sum dot copy".split(" ")
+    for op in ops:
+        d.add_op(op, "f64", "f64", 8, Claim("VERIFIED", "probe", fx, "00", fx))
+    d.add_dtype("f64", Claim("VERIFIED", "probe", fx, "00", fx))
+    return d
+
+
+def test_capability(sha: str, commit: str) -> None:
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    ev: ProbeEvidence = ProbeEvidence(sha, commit, "work/discovery/F02-compute.md#probe-windows-x64", "tigr-native")
+    if len(sha) == 0:
+        ev.runtime_version = "tigr-interpreter"
+    lt: int = live_tensor_count()
+    d: BackendDesc = be.probe(ev)
+    check("probe leaves no tensors open", live_tensor_count() == lt)
+    check("every probe check passed", be.probe_failures == 0 and be.probe_checks == 17)
+    check("probe leaves no fences pending", pending_fences() == 0)
+    check("reference cpu", d.reference and d.kind == "cpu" and d.subtype == "scalar")
+    check("backend id", d.backend_id == "cpu-scalar-ref")
+    check("bulk io is scalar_loop", d.info.bulk_float_io_mode == "scalar_loop")
+    check("inference not probed", d.claims.inference.status == "NOT_PROBED")
+    check("backward not probed", d.claims.backward.status == "NOT_PROBED")
+    check("max_allocation_bytes unknown", d.info.max_allocation_bytes.status == "UNKNOWN")
+    validate_claim(d.claims.available)
+    validate_claim(d.claims.inference)
+    validate_claim(d.claims.backward)
+    validate_claim(d.claims.bulk_float_io)
+    validate_claim(d.claims.can_import_external_buffer)
+    for o in d.ops:
+        validate_claim(o.status)
+    for dt in d.dtypes:
+        validate_claim(dt.status)
+    check("every probe claim is well-formed", True)
+    check("15 op entries", len(d.ops) == 15)
+    js: str = d.to_json()
+    check("json has no gpu/npu", not contains(js, "\"gpu\"") and not contains(js, "\"npu\""))
+    check("json says scalar_loop", contains(js, "\"mode\":\"scalar_loop\""))
+    disp: Dispatcher = Dispatcher()
+    p: ExecutionPlan = make_main_plan()
+    if len(sha) == 0:
+        check("interpreter: available NOT_PROBED", d.claims.available.status == "NOT_PROBED")
+        check("interpreter: no VERIFIED anywhere", not contains(js, "VERIFIED"))
+        check("interpreter: unavailable_reason set", len(d.info.unavailable_reason) > 0)
+        disp.register(d)
+        select_err("unverified backend not dispatched", disp, p, False, "CAPABILITY_UNVERIFIED", "backend.not_probed")
+    else:
+        check("native: available VERIFIED", d.claims.available.status == "VERIFIED")
+        check("native: add f64 VERIFIED", d.op_status("add", "f64") == "VERIFIED")
+        check("native: mul f32 VERIFIED", d.op_status("mul", "f32") == "VERIFIED")
+        check("native: copy u8 VERIFIED", d.op_status("copy", "u8") == "VERIFIED")
+        check("native: no add i32 entry", d.op_status("add", "i32") == "UNSUPPORTED")
+        check("native: kernel_ready add f64", kernel_ready(d, "add", "f64"))
+        check("native: not scheduler-dispatchable (inference NOT_PROBED)", not contract_dispatchable(d, "add", "f64", False))
+        print("CAPABILITY_JSON", js)
+        disp.register(d)
+        check("native: kernel select cpu", disp.select(p, False) == "cpu-scalar-ref")
+        select_err("eligibility needs inference parity", disp, p, True, "CAPABILITY_UNVERIFIED", "backend.not_probed")
+        ins: list[TensorDesc] = []
+        outs: list[TensorDesc] = []
+        for i in range(3):
+            ins.append(tensor_empty("f64", shape1(4), "job.test"))
+        outs.append(tensor_empty("f64", shape1(4), "job.test"))
+        from_list_f(ins[0], vec(1.0, 2.0, 3.0, 4.0))
+        from_list_f(ins[1], vec(0.5, 0.5, 0.5, 0.5))
+        from_list_f(ins[2], vec(2.0, -1.0, 0.5, 4.0))
+        r: ExecResult = disp.dispatch(p, ins, outs, False)
+        check("dispatched plan sum", r.ok() and r.scalars[0] == 20.25 and r.backend_id == "cpu-scalar-ref")
+        for t in ins:
+            t.close()
+        for t2 in outs:
+            t2.close()
+    if len(sha) == 0:
+        print("CAPABILITY_JSON", js)
+    # No fake acceleration: a GPU descriptor with (fixture) VERIFIED claims is
+    # selected first, but dispatch refuses because no GPU executor exists.
+    d2: Dispatcher = Dispatcher()
+    d2.register(fixture_gpu())
+    check("fixture gpu selected by claims", d2.select(p, False) == "gpu-fixture")
+    ins2: list[TensorDesc] = []
+    outs2: list[TensorDesc] = []
+    for i in range(3):
+        ins2.append(tensor_empty("f64", shape1(4), "job.test"))
+    outs2.append(tensor_empty("f64", shape1(4), "job.test"))
+    dispatch_err("no executor for gpu", d2, p, ins2, outs2, "UNSUPPORTED", "backend.no_executor")
+    check("gpu refusal ran nothing", d2.cpu.submitted == 0)
+    for t3 in ins2:
+        t3.close()
+    for t4 in outs2:
+        t4.close()
+    gpu2: BackendDesc = fixture_gpu()
+    register_err("duplicate backend id", d2, gpu2, "MALFORMED", "backend.duplicate_id")
+    d3: Dispatcher = Dispatcher()
+    ref1: BackendDesc = be.probe(ProbeEvidence("", "", ""))
+    d3.register(ref1)
+    ref1.backend_id = "cpu-scalar-ref-2"
+    register_err("second reference backend rejected", d3, ref1, "MALFORMED", "backend.reference")
+
+
+def main() -> None:
+    argv: list[str] = sys.argv
+    sha: str = ""
+    commit: str = ""
+    if len(argv) > 2:
+        sha = argv[1]
+        commit = argv[2]
+    test_claims()
+    test_plan_builder()
+    test_main_plan()
+    test_strided_f32()
+    test_binding_errors()
+    test_capability(sha, commit)
+    print("compute tests: passed", passed[0], "failed", failed[0])
+    if failed[0] > 0:
+        sys.exit(1)
+
+
+main()

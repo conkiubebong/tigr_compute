@@ -1,0 +1,77 @@
+# Leak gate driver (tensor-backend.md section 4.6): N rounds of build plan / bind / submit / close.
+# Build with --mem-stats and compare live blocks for different N; the count must not grow with N.
+import sys
+from tensor import TensorDesc, tensor_empty, from_list_f, live_buffer_count, live_tensor_count
+from compute import ExecutionPlan, PlanLimits, CpuReferenceBackend, ExecResult, pending_fences
+from compute import BackendDesc, ProbeEvidence, Dispatcher
+
+
+def shape1(n: int) -> list[int]:
+    s: list[int] = []
+    s.append(n)
+    return s
+
+
+def round_trip(be: CpuReferenceBackend, i: int) -> float:
+    p: ExecutionPlan = ExecutionPlan("plan.leak", PlanLimits())
+    a: int = p.declare_input("f32", shape1(16))
+    b: int = p.declare_input("f32", shape1(16))
+    c: int = p.declare_input("f32", shape1(16))
+    o: int = p.declare_output("f32", shape1(16))
+    t: int = p.add(a, b)
+    u: int = p.mul(t, c)
+    p.store(u, o)
+    p.sum(u)
+    p.dot(u, c)
+    f: int = p.full("f32", shape1(16), 0.5)
+    p.dot(f, u)
+    p.seal()
+    ins: list[TensorDesc] = []
+    outs: list[TensorDesc] = []
+    for k in range(3):
+        ins.append(tensor_empty("f32", shape1(16), "job.leak", "request_scoped"))
+    outs.append(tensor_empty("f32", shape1(16), "job.leak"))
+    vals: list[float] = []
+    for k in range(16):
+        vals.append(float((k * 7 + i) % 13) * 0.5)
+    from_list_f(ins[0], vals)
+    from_list_f(ins[1], vals)
+    from_list_f(ins[2], vals)
+    r: ExecResult = be.submit(p, ins, outs)
+    total: float = r.scalars[0] + r.scalars[1] + r.scalars[2]
+    for x in ins:
+        x.close()
+    for y in outs:
+        y.close()
+    return total
+
+
+def probe_round(be: CpuReferenceBackend) -> int:
+    # Capability path: probe (6 plans), JSON, and a dispatcher holding a copy.
+    # Bind the evidence first: a temporary class argument to a borrowed parameter
+    # is not dropped under DaoMai 0.2.36 --strict (F02 report, compiler gap 2).
+    ev: ProbeEvidence = ProbeEvidence("ab", "cd", "ev#leak")
+    d: BackendDesc = be.probe(ev)
+    js: str = d.to_json()
+    disp: Dispatcher = Dispatcher()
+    disp.register(d)
+    return len(js) + disp.backend_count()
+
+
+def main() -> None:
+    n: int = 10
+    argv: list[str] = sys.argv
+    if len(argv) > 1:
+        n = int(argv[1])
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    with_probe: bool = len(argv) > 2
+    acc: float = 0.0
+    for i in range(n):
+        acc = acc + round_trip(be, i)
+        if with_probe:
+            acc = acc + float(probe_round(be))
+    print("rounds", n, "checksum", acc, "open_buffers", live_buffer_count(), "open_tensors", live_tensor_count(),
+          "pending_fences", pending_fences())
+
+
+main()

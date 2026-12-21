@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Backend capability, execution plans, a CPU scalar reference backend and dispatch
+for TANN contract v1, on top of tigr_tensor. Depends on tensor; tensor never
+imports compute. No GPU, NPU or SIMD acceleration is implemented or claimed."""
+from ._claim import Claim, Measurement, ProbeEvidence, validate_claim, claim_from_probe, json_str
+from ._backend import BackendDesc, BackendClaims, BackendInfo, DTypeSupport, OpSupport, contract_dispatchable, kernel_ready
+from ._plan import ExecutionPlan, PlanLimits, op_name, HARD_MAX_OPS, HARD_MAX_DEPTH
+from ._fence import Fence, pending_fences
+from ._cpu import CpuReferenceBackend, ExecResult, ErrorInfo, CPU_BACKEND_ID, estimate_temp_bytes
+from ._dispatch import Dispatcher

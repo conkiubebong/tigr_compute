@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""BackendDesc (contract v1 tensor-backend.md section 5) and the dispatchability rule."""
+
+from ._claim import Claim, Measurement, json_str, copy_claim
+
+
+class DTypeSupport:
+    """{ dtype, status: Claim }."""
+
+    dtype: str
+    status: Claim
+
+    def __init__(self, dtype: str, status: Claim) -> None:
+        self.dtype = dtype
+        self.status = status
+
+    def to_json(self) -> str:
+        """Return the entry as JSON."""
+        return "{\"dtype\":" + json_str(self.dtype) + ",\"status\":" + self.status.to_json() + "}"
+
+
+class OpSupport:
+    """{ op, dtypes, accum_dtype, max_rank, status: Claim, parity_ref }.
+
+    One entry per (op, dtype) pair, so each claim covers exactly what its
+    probe checked."""
+
+    op: str
+    dtypes: list[str]
+    accum_dtype: str
+    max_rank: int
+    status: Claim
+    parity_ref: str
+
+    def __init__(self, op: str, dtype: str, accum_dtype: str, max_rank: int, status: Claim,
+                 parity_ref: str = "") -> None:
+        self.op = op
+        self.dtypes = []
+        self.dtypes.append(dtype)
+        self.accum_dtype = accum_dtype
+        self.max_rank = max_rank
+        self.status = status
+        self.parity_ref = parity_ref
+
+    def covers(self, op: str, dtype: str) -> bool:
+        """Return True if this entry is for op and lists dtype."""
+        if self.op != op:
+            return False
+        for d in self.dtypes:
+            if d == dtype:
+                return True
+        return False
+
+    def to_json(self) -> str:
+        """Return the entry as JSON."""
+        s: str = "{\"op\":" + json_str(self.op) + ",\"dtypes\":["
+        for i in range(len(self.dtypes)):
+            if i > 0:
+                s = s + ","
+            s = s + json_str(self.dtypes[i])
+        s = s + "],\"accum_dtype\":" + json_str(self.accum_dtype) + ",\"max_rank\":" + str(self.max_rank)
+        s = s + ",\"status\":" + self.status.to_json()
+        if len(self.parity_ref) > 0:
+            s = s + ",\"parity_ref\":" + json_str(self.parity_ref)
+        return s + "}"
+
+
+class BackendClaims:
+    """The descriptor-level claims of a BackendDesc."""
+
+    available: Claim
+    inference: Claim
+    backward: Claim
+    bulk_float_io: Claim
+    can_import_external_buffer: Claim
+
+    def __init__(self, available: Claim, inference: Claim, backward: Claim, bulk_float_io: Claim,
+                 can_import_external_buffer: Claim) -> None:
+        self.available = available
+        self.inference = inference
+        self.backward = backward
+        self.bulk_float_io = bulk_float_io
+        self.can_import_external_buffer = can_import_external_buffer
+
+
+class BackendInfo:
+    """The plain descriptor fields of a BackendDesc."""
+
+    schema: str
+    runtime_version: str
+    bulk_float_io_mode: str
+    max_allocation_bytes: Measurement
+    alignment: int
+    location: str
+    unavailable_reason: str
+
+    def __init__(self, runtime_version: str, max_allocation_bytes: Measurement, unavailable_reason: str) -> None:
+        self.schema = "tann.backend.desc/1"
+        self.runtime_version = runtime_version
+        self.bulk_float_io_mode = "scalar_loop"
+        self.max_allocation_bytes = max_allocation_bytes
+        self.alignment = 64
+        self.location = "host"
+        self.unavailable_reason = unavailable_reason
+
+
+class BackendDesc:
+    """tann.backend.desc/1. Every support field is a Claim; nothing is a bare boolean.
+
+    bulk_float_io is always mode scalar_loop in v1 (ADR 0003). The contract
+    fields are grouped into claims (BackendClaims) and info (BackendInfo); to_json()
+    emits the flat contract shape. The grouping keeps each class at 8 fields or
+    fewer, because DaoMai 0.2.36 --strict native leaks a 9+ field instance that
+    holds a class field (F02 report)."""
+
+    backend_id: str
+    kind: str
+    subtype: str
+    reference: bool
+    claims: BackendClaims
+    dtypes: list[DTypeSupport]
+    ops: list[OpSupport]
+    info: BackendInfo
+
+    def __init__(self, backend_id: str, kind: str, subtype: str, reference: bool, runtime_version: str,
+                 available: Claim, inference: Claim, backward: Claim, bulk_status: Claim,
+                 max_allocation_bytes: Measurement, can_import: Claim, unavailable_reason: str = "") -> None:
+        self.backend_id = backend_id
+        self.kind = kind
+        self.subtype = subtype
+        self.reference = reference
+        self.claims = BackendClaims(available, inference, backward, bulk_status, can_import)
+        self.dtypes = []
+        self.ops = []
+        self.info = BackendInfo(runtime_version, max_allocation_bytes, unavailable_reason)
+
+    def add_dtype(self, dtype: str, status: Claim) -> None:
+        """Append a DTypeSupport entry."""
+        entry: DTypeSupport = DTypeSupport(dtype, copy_claim(status))
+        self.dtypes.append(entry)
+
+    def add_op(self, op: str, dtype: str, accum_dtype: str, max_rank: int, status: Claim) -> None:
+        """Append an OpSupport entry for one (op, dtype) pair."""
+        entry: OpSupport = OpSupport(op, dtype, accum_dtype, max_rank, copy_claim(status))
+        self.ops.append(entry)
+
+    def op_status(self, op: str, dtype: str) -> str:
+        """Return the claim status for (op, dtype), or UNSUPPORTED if the backend has no entry."""
+        for o in self.ops:
+            if o.covers(op, dtype):
+                return o.status.status
+        return "UNSUPPORTED"
+
+    def dtype_status(self, dtype: str) -> str:
+        """Return the claim status for dtype, or UNSUPPORTED if the backend has no entry."""
+        for d in self.dtypes:
+            if d.dtype == dtype:
+                return d.status.status
+        return "UNSUPPORTED"
+
+    def to_json(self) -> str:
+        """Return the descriptor as a JSON object (no addresses, no nulls)."""
+        s: str = "{\"schema\":" + json_str(self.info.schema) + ",\"backend_id\":" + json_str(self.backend_id)
+        s = s + ",\"kind\":" + json_str(self.kind) + ",\"subtype\":" + json_str(self.subtype)
+        if self.reference:
+            s = s + ",\"reference\":true"
+        else:
+            s = s + ",\"reference\":false"
+        s = s + ",\"runtime_version\":" + json_str(self.info.runtime_version)
+        s = s + ",\"available\":" + self.claims.available.to_json()
+        s = s + ",\"inference\":" + self.claims.inference.to_json()
+        s = s + ",\"backward\":" + self.claims.backward.to_json()
+        s = s + ",\"dtypes\":["
+        for i in range(len(self.dtypes)):
+            if i > 0:
+                s = s + ","
+            s = s + self.dtypes[i].to_json()
+        s = s + "],\"ops\":["
+        for j in range(len(self.ops)):
+            if j > 0:
+                s = s + ","
+            s = s + self.ops[j].to_json()
+        s = s + "],\"bulk_float_io\":{\"mode\":" + json_str(self.info.bulk_float_io_mode)
+        s = s + ",\"status\":" + self.claims.bulk_float_io.to_json() + "}"
+        s = s + ",\"max_allocation_bytes\":" + self.info.max_allocation_bytes.to_json()
+        s = s + ",\"alignment\":" + str(self.info.alignment) + ",\"location\":" + json_str(self.info.location)
+        s = s + ",\"can_import_external_buffer\":" + self.claims.can_import_external_buffer.to_json()
+        if len(self.info.unavailable_reason) > 0:
+            s = s + ",\"unavailable_reason\":" + json_str(self.info.unavailable_reason)
+        return s + "}"
+
+
+def copy_backend_desc(d: BackendDesc) -> BackendDesc:
+    """Return a deep copy of d (descriptors are move-only owned records under --strict)."""
+    m: Measurement = Measurement(d.info.max_allocation_bytes.status, d.info.max_allocation_bytes.unit,
+                                 d.info.max_allocation_bytes.value, d.info.max_allocation_bytes.method)
+    out: BackendDesc = BackendDesc(d.backend_id, d.kind, d.subtype, d.reference, d.info.runtime_version,
+                                   copy_claim(d.claims.available), copy_claim(d.claims.inference), copy_claim(d.claims.backward),
+                                   copy_claim(d.claims.bulk_float_io), m, copy_claim(d.claims.can_import_external_buffer),
+                                   d.info.unavailable_reason)
+    for x in d.dtypes:
+        out.add_dtype(x.dtype, x.status)
+    for o in d.ops:
+        for dt in o.dtypes:
+            out.add_op(o.op, dt, o.accum_dtype, o.max_rank, o.status)
+    return out
+
+
+def contract_dispatchable(desc: BackendDesc, op: str, dtype: str, training: bool) -> bool:
+    """tensor-backend.md section 5: available, op status, dtype status and inference
+    (backward when training) must all be VERIFIED. Unknown kinds are never dispatchable."""
+    if desc.kind != "cpu" and desc.kind != "gpu" and desc.kind != "npu":
+        return False
+    if not desc.claims.available.verified():
+        return False
+    if desc.op_status(op, dtype) != "VERIFIED":
+        return False
+    if desc.dtype_status(dtype) != "VERIFIED":
+        return False
+    if training:
+        return desc.claims.backward.verified()
+    return desc.claims.inference.verified()
+
+
+def kernel_ready(desc: BackendDesc, op: str, dtype: str) -> bool:
+    """Weaker, local rule used to run a kernel plan on this node: available, op and dtype
+    VERIFIED. It ignores model-level inference parity, so it must never be used for
+    scheduler eligibility; use contract_dispatchable for that."""
+    if desc.kind != "cpu" and desc.kind != "gpu" and desc.kind != "npu":
+        return False
+    if not desc.claims.available.verified():
+        return False
+    return desc.op_status(op, dtype) == "VERIFIED" and desc.dtype_status(dtype) == "VERIFIED"

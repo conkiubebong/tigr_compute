@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Claim and Measurement (contract v1 common.md section 3) with the hygiene checks
+and a minimal JSON writer for capability reports. No bare booleans for support."""
+
+from tensor import TensorError
+
+CLAIM_STATUSES: str = "VERIFIED BUILD_ONLY DECLARED NOT_PROBED BLOCKED FAILED UNSUPPORTED"
+CLAIM_SOURCES: str = "probe module_update_json catalog config policy"
+
+
+def _in_words(value: str, words: str) -> bool:
+    if len(value) == 0:
+        return False
+    parts: list[str] = words.split(" ")
+    for w in parts:
+        if w == value:
+            return True
+    return False
+
+
+def json_str(value: str) -> str:
+    """Return value as a JSON string literal (escapes quote, backslash and control bytes)."""
+    out: str = "\""
+    for i in range(len(value)):
+        ch: str = value[i]
+        c: int = ord(ch)
+        if ch == "\"":
+            out = out + "\\\""
+        elif ch == "\\":
+            out = out + "\\\\"
+        elif c == 10:
+            out = out + "\\n"
+        elif c == 13:
+            out = out + "\\r"
+        elif c == 9:
+            out = out + "\\t"
+        elif c < 32:
+            out = out + "\\u00" + "0123456789abcdef"[c // 16] + "0123456789abcdef"[c % 16]
+        else:
+            out = out + ch
+    return out + "\""
+
+
+class Claim:
+    """A support statement: status plus the evidence its status requires.
+
+    Empty strings mean "absent" and are omitted from JSON. Use validate_claim()
+    before emitting a claim to another component."""
+
+    status: str
+    source: str
+    evidence_ref: str
+    artifact_sha256: str
+    compiler_commit: str
+    blocker: str
+
+    def __init__(self, status: str, source: str, evidence_ref: str = "", artifact_sha256: str = "",
+                 compiler_commit: str = "", blocker: str = "") -> None:
+        self.status = status
+        self.source = source
+        self.evidence_ref = evidence_ref
+        self.artifact_sha256 = artifact_sha256
+        self.compiler_commit = compiler_commit
+        self.blocker = blocker
+
+    def verified(self) -> bool:
+        """Return True only for status VERIFIED (the only eligible status)."""
+        return self.status == "VERIFIED"
+
+    def to_json(self) -> str:
+        """Return the claim as a JSON object; absent fields are omitted (no null)."""
+        s: str = "{\"status\":" + json_str(self.status) + ",\"source\":" + json_str(self.source)
+        if len(self.evidence_ref) > 0:
+            s = s + ",\"evidence_ref\":" + json_str(self.evidence_ref)
+        if len(self.artifact_sha256) > 0:
+            s = s + ",\"artifact_sha256\":" + json_str(self.artifact_sha256)
+        if len(self.compiler_commit) > 0:
+            s = s + ",\"compiler_commit\":" + json_str(self.compiler_commit)
+        if len(self.blocker) > 0:
+            s = s + ",\"blocker\":" + json_str(self.blocker)
+        return s + "}"
+
+
+def copy_claim(c: Claim) -> Claim:
+    """Return a new Claim with the same fields (class instances are move-only under --strict)."""
+    return Claim(c.status, c.source, c.evidence_ref, c.artifact_sha256, c.compiler_commit, c.blocker)
+
+
+def validate_claim(c: Claim) -> None:
+    """Apply common.md section 3 rules. Raises MALFORMED/claim.status, claim.source or claim.no_evidence."""
+    if not _in_words(c.status, CLAIM_STATUSES):
+        raise TensorError("MALFORMED", "claim.status", "unknown claim status")
+    if not _in_words(c.source, CLAIM_SOURCES):
+        raise TensorError("MALFORMED", "claim.source", "unknown claim source")
+    st: str = c.status
+    if (st == "VERIFIED" or st == "BUILD_ONLY") and c.source != "probe":
+        raise TensorError("MALFORMED", "claim.source", "VERIFIED and BUILD_ONLY claims need source=probe")
+    needs_ref: bool = st == "VERIFIED" or st == "BUILD_ONLY" or st == "FAILED" or st == "BLOCKED"
+    if needs_ref and len(c.evidence_ref) == 0:
+        raise TensorError("MALFORMED", "claim.no_evidence", "claim status needs evidence_ref")
+    if (st == "VERIFIED" or st == "BUILD_ONLY") and len(c.artifact_sha256) == 0:
+        raise TensorError("MALFORMED", "claim.no_evidence", "claim status needs artifact_sha256")
+    if (st == "VERIFIED" or st == "BUILD_ONLY" or st == "FAILED") and len(c.compiler_commit) == 0:
+        raise TensorError("MALFORMED", "claim.no_evidence", "claim status needs compiler_commit")
+    if st == "BLOCKED" and len(c.blocker) == 0:
+        raise TensorError("MALFORMED", "claim.no_evidence", "BLOCKED claim needs blocker")
+
+
+class Measurement:
+    """Measurement { status MEASURED|UNKNOWN|NOT_APPLICABLE, value, unit, method }."""
+
+    status: str
+    value: int
+    unit: str
+    method: str
+
+    def __init__(self, status: str, unit: str, value: int = 0, method: str = "") -> None:
+        self.status = status
+        self.unit = unit
+        self.value = value
+        self.method = method
+
+    def to_json(self) -> str:
+        """Return the measurement as JSON; value and method appear only when MEASURED."""
+        s: str = "{\"status\":" + json_str(self.status)
+        if self.status == "MEASURED":
+            s = s + ",\"value\":" + str(self.value) + ",\"method\":" + json_str(self.method)
+        return s + ",\"unit\":" + json_str(self.unit) + "}"
+
+
+class ProbeEvidence:
+    """What the harness knows about the binary that runs a probe.
+
+    artifact_sha256 is the SHA-256 of the exact native binary that is executing
+    (computed outside the program and passed in). It is empty under the
+    interpreter, so no claim produced there can be VERIFIED."""
+
+    artifact_sha256: str
+    compiler_commit: str
+    evidence_ref: str
+    runtime_version: str
+
+    def __init__(self, artifact_sha256: str, compiler_commit: str, evidence_ref: str,
+                 runtime_version: str = "tigr-native") -> None:
+        self.artifact_sha256 = artifact_sha256
+        self.compiler_commit = compiler_commit
+        self.evidence_ref = evidence_ref
+        self.runtime_version = runtime_version
+
+
+def claim_from_probe(passed: bool, ev: ProbeEvidence) -> Claim:
+    """Turn a probe outcome into a Claim without overstating it.
+
+    passed with artifact and commit -> VERIFIED; failed with commit -> FAILED;
+    any outcome without the evidence its status needs -> NOT_PROBED (source probe)."""
+    has_commit: bool = len(ev.compiler_commit) > 0 and len(ev.evidence_ref) > 0
+    if passed:
+        if has_commit and len(ev.artifact_sha256) > 0:
+            return Claim("VERIFIED", "probe", ev.evidence_ref, ev.artifact_sha256, ev.compiler_commit)
+        return Claim("NOT_PROBED", "probe")
+    if has_commit:
+        return Claim("FAILED", "probe", ev.evidence_ref, "", ev.compiler_commit)
+    return Claim("NOT_PROBED", "probe")

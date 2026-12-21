@@ -1,0 +1,402 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""ExecutionPlan: a bounded DAG of tensor ops over symbolic values.
+
+A plan holds no tensors, only value declarations (dtype, shape, kind) and op
+nodes. Each op may only read values that are already defined, and each
+temp/output/scalar is written exactly once, so insertion order is a
+topological order and the graph is acyclic by construction. Limits are
+checked when a node is added, before it exists (task-lifecycle.md
+graph_limits shape: max_ops, max_depth, max_concurrency)."""
+
+from tensor import TensorError, check_dtype, dtype_is_float, MAX_RANK
+
+# Value kinds.
+V_INPUT: int = 0
+V_OUTPUT: int = 1
+V_TEMP: int = 2
+V_SCALAR: int = 3
+
+# Op codes. Names match BackendDesc.ops[].op.
+OP_ADD: int = 0
+OP_MUL: int = 1
+OP_SUM: int = 2
+OP_DOT: int = 3
+OP_COPY: int = 4
+OP_FILL: int = 5
+
+# Hard caps a PlanLimits can never exceed.
+HARD_MAX_OPS: int = 4096
+HARD_MAX_DEPTH: int = 256
+DEFAULT_MAX_OPS: int = 64
+DEFAULT_MAX_DEPTH: int = 32
+
+
+def op_name(code: int) -> str:
+    """Return the BackendDesc op name for an op code."""
+    if code == OP_ADD:
+        return "add"
+    if code == OP_MUL:
+        return "mul"
+    if code == OP_SUM:
+        return "sum"
+    if code == OP_DOT:
+        return "dot"
+    if code == OP_COPY:
+        return "copy"
+    return "fill"
+
+
+class PlanLimits:
+    """Bounds for one plan. max_concurrency is how many ops a backend may run at
+    once; the CPU reference backend runs ops one at a time, so it is 1."""
+
+    max_ops: int
+    max_depth: int
+    max_concurrency: int
+
+    def __init__(self, max_ops: int = 64, max_depth: int = 32, max_concurrency: int = 1) -> None:
+        if max_ops < 1 or max_ops > HARD_MAX_OPS:
+            raise TensorError("INVALID_INPUT", "plan.limits", "max_ops must be in 1..4096")
+        if max_depth < 1 or max_depth > HARD_MAX_DEPTH:
+            raise TensorError("INVALID_INPUT", "plan.limits", "max_depth must be in 1..256")
+        if max_concurrency < 1:
+            raise TensorError("INVALID_INPUT", "plan.limits", "max_concurrency must be >= 1")
+        self.max_ops = max_ops
+        self.max_depth = max_depth
+        self.max_concurrency = max_concurrency
+
+
+DTYPE_NAMES: str = "f32 f64 i32 i64 u8"
+
+
+def dtype_code(dtype: str) -> int:
+    """Return the plan dtype code (index into DTYPE_NAMES) of a checked dtype."""
+    names: list[str] = DTYPE_NAMES.split(" ")
+    for i in range(len(names)):
+        if names[i] == dtype:
+            return i
+    raise TensorError("UNSUPPORTED", "dtype.unknown", "dtype is not in the v1 registry")
+
+
+def dtype_name(code: int) -> str:
+    """Return the dtype string for a plan dtype code."""
+    names: list[str] = DTYPE_NAMES.split(" ")
+    return names[code]
+
+
+def _check_decl(dtype: str, shape: list[int]) -> None:
+    # TensorDesc rules 1-2 for a row-major declaration (rules 3-4 hold by
+    # construction): rank <= 8, dims 1..2^31-1, then the dtype, then the
+    # element count <= 2^53-1. Same codes as tigr_tensor.validate_tensor_desc.
+    # No temporary strides list: in a method, a local list built by
+    # row_major_strides leaked 2 blocks per call under --strict (F02 report).
+    if len(shape) > MAX_RANK:
+        raise TensorError("INVALID_INPUT", "shape.rank", "rank must be <= 8")
+    for d in shape:
+        if d < 1 or d > 2147483647:
+            raise TensorError("INVALID_INPUT", "shape.dim", "each dim must be in 1..2^31-1")
+    check_dtype(dtype)
+    n: int = 1
+    for d2 in shape:
+        if n > 9007199254740991 // d2:
+            raise TensorError("OVERFLOW", "tensor.elements", "element count exceeds 2^53-1")
+        n = n * d2
+
+
+class FillConst:
+    """One fill constant (boxed so ExecutionPlan has no list[float] field; see below)."""
+
+    value: float
+
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+
+class ExecutionPlan:
+    """A sealed-once DAG of tensor ops. Build it with declare_input/declare_output/add/mul/sum/dot/
+    full/store, then call seal(). Value ids are ints returned by the builders.
+
+    Field types are deliberate: DaoMai 0.2.36 --strict native leaks the whole
+    instance of a class with 9 or more fields when one field is list[float],
+    list[str], list[bool] or a class (F02 probes-f02/leak_*). So dtypes are int
+    codes, flags are ints and fill constants are a list of boxed floats."""
+
+    plan_id: str
+    max_ops: int
+    max_depth: int
+    max_concurrency: int
+    sealed: bool
+    # Value table (struct of arrays; shapes use MAX_RANK ints per value).
+    v_kind: list[int]
+    v_dtype: list[int]
+    v_rank: list[int]
+    v_shape: list[int]
+    v_index: list[int]
+    v_depth: list[int]
+    v_defined: list[int]
+    v_last_use: list[int]
+    n_inputs: int
+    n_outputs: int
+    n_temps: int
+    n_scalars: int
+    # Op table.
+    o_code: list[int]
+    o_a: list[int]
+    o_b: list[int]
+    o_dst: list[int]
+    o_value: list[FillConst]
+
+    def __init__(self, plan_id: str, limits: PlanLimits) -> None:
+        if len(plan_id) < 1 or len(plan_id) > 128:
+            raise TensorError("MALFORMED", "id.plan_id", "id length must be 1..128")
+        self.plan_id = plan_id
+        self.max_ops = limits.max_ops
+        self.max_depth = limits.max_depth
+        self.max_concurrency = limits.max_concurrency
+        self.sealed = False
+        self.v_kind = []
+        self.v_dtype = []
+        self.v_rank = []
+        self.v_shape = []
+        self.v_index = []
+        self.v_depth = []
+        self.v_defined = []
+        self.v_last_use = []
+        self.n_inputs = 0
+        self.n_outputs = 0
+        self.n_temps = 0
+        self.n_scalars = 0
+        self.o_code = []
+        self.o_a = []
+        self.o_b = []
+        self.o_dst = []
+        self.o_value = []
+
+    # ---- value table -------------------------------------------------
+    def _open(self) -> None:
+        if self.sealed:
+            raise TensorError("INVALID_INPUT", "plan.sealed", "plan is sealed")
+
+    def _new_value(self, kind: int, dtype: str, shape: list[int], index: int, depth: int, defined: bool) -> int:
+        vid: int = len(self.v_kind)
+        code: int = dtype_code(dtype)
+        self.v_kind.append(kind)
+        self.v_dtype.append(code)
+        self.v_rank.append(len(shape))
+        for i in range(MAX_RANK):
+            if i < len(shape):
+                self.v_shape.append(shape[i])
+            else:
+                self.v_shape.append(0)
+        self.v_index.append(index)
+        self.v_depth.append(depth)
+        if defined:
+            self.v_defined.append(1)
+        else:
+            self.v_defined.append(0)
+        self.v_last_use.append(-1)
+        return vid
+
+    def _check_value(self, vid: int) -> None:
+        if vid < 0 or vid >= len(self.v_kind):
+            raise TensorError("INVALID_INPUT", "plan.value", "unknown value id")
+
+    def shape_of(self, vid: int) -> list[int]:
+        """Return the declared shape of a tensor value."""
+        self._check_value(vid)
+        out: list[int] = []
+        for i in range(self.v_rank[vid]):
+            out.append(self.v_shape[vid * MAX_RANK + i])
+        return out
+
+    def _same_shape(self, a: int, b: int) -> bool:
+        if self.v_rank[a] != self.v_rank[b]:
+            return False
+        for i in range(self.v_rank[a]):
+            if self.v_shape[a * MAX_RANK + i] != self.v_shape[b * MAX_RANK + i]:
+                return False
+        return True
+
+    def _read(self, vid: int) -> None:
+        # An operand must be an already-defined tensor value (never a scalar).
+        self._check_value(vid)
+        if self.v_kind[vid] == V_SCALAR:
+            raise TensorError("INVALID_INPUT", "plan.operand_kind", "operand must be a tensor value")
+        if self.v_defined[vid] == 0:
+            raise TensorError("INVALID_INPUT", "plan.undefined_value", "operand is read before it is written")
+
+    def _float_operand(self, vid: int) -> None:
+        if not dtype_is_float(dtype_name(self.v_dtype[vid])):
+            raise TensorError("UNSUPPORTED", "op.dtype", "op needs an f32 or f64 value")
+
+    def _pair(self, a: int, b: int) -> None:
+        self._read(a)
+        self._read(b)
+        if self.v_dtype[a] != self.v_dtype[b]:
+            raise TensorError("INVALID_INPUT", "dtype.mismatch", "operand dtypes differ")
+        if not self._same_shape(a, b):
+            raise TensorError("INVALID_INPUT", "shape.mismatch", "operand shapes differ")
+
+    def _depth_after(self, a: int, b: int) -> int:
+        d: int = 0
+        if a >= 0 and self.v_depth[a] > d:
+            d = self.v_depth[a]
+        if b >= 0 and self.v_depth[b] > d:
+            d = self.v_depth[b]
+        d = d + 1
+        if d > self.max_depth:
+            raise TensorError("OVERFLOW", "plan.depth", "plan depth exceeds max_depth")
+        return d
+
+    def _push_op(self, code: int, a: int, b: int, dst: int, value: float) -> None:
+        if len(self.o_code) >= self.max_ops:
+            raise TensorError("OVERFLOW", "plan.ops", "plan op count exceeds max_ops")
+        k: int = len(self.o_code)
+        self.o_code.append(code)
+        self.o_a.append(a)
+        self.o_b.append(b)
+        self.o_dst.append(dst)
+        box: FillConst = FillConst(value)
+        self.o_value.append(box)
+        if a >= 0:
+            self.v_last_use[a] = k
+        if b >= 0:
+            self.v_last_use[b] = k
+        if self.v_last_use[dst] < k:
+            self.v_last_use[dst] = k
+
+    def _declared(self, dtype: str, shape: list[int]) -> None:
+        _check_decl(dtype, shape)
+
+    # ---- builders ----------------------------------------------------
+    def declare_input(self, dtype: str, shape: list[int]) -> int:
+        """Declare the next input; submit() binds inputs[k] (same dtype and shape, any layout)."""
+        self._open()
+        self._declared(dtype, shape)
+        vid: int = self._new_value(V_INPUT, dtype, shape, self.n_inputs, 0, True)
+        self.n_inputs = self.n_inputs + 1
+        return vid
+
+    def declare_output(self, dtype: str, shape: list[int]) -> int:
+        """Declare the next output; submit() binds outputs[k]. It must be written once by store()."""
+        self._open()
+        self._declared(dtype, shape)
+        vid: int = self._new_value(V_OUTPUT, dtype, shape, self.n_outputs, 0, False)
+        self.n_outputs = self.n_outputs + 1
+        return vid
+
+    def _binary(self, code: int, a: int, b: int) -> int:
+        self._open()
+        self._pair(a, b)
+        self._float_operand(a)
+        if len(self.o_code) >= self.max_ops:
+            raise TensorError("OVERFLOW", "plan.ops", "plan op count exceeds max_ops")
+        d: int = self._depth_after(a, b)
+        shp: list[int] = self.shape_of(a)
+        dst: int = self._new_value(V_TEMP, dtype_name(self.v_dtype[a]), shp, self.n_temps, d, True)
+        self.n_temps = self.n_temps + 1
+        self._push_op(code, a, b, dst, 0.0)
+        return dst
+
+    def add(self, a: int, b: int) -> int:
+        """Return a new temp value a + b (elementwise, f32/f64, same dtype and shape)."""
+        return self._binary(OP_ADD, a, b)
+
+    def mul(self, a: int, b: int) -> int:
+        """Return a new temp value a * b (elementwise, f32/f64, same dtype and shape)."""
+        return self._binary(OP_MUL, a, b)
+
+    def _reduce(self, code: int, a: int, b: int) -> int:
+        self._open()
+        if b >= 0:
+            self._pair(a, b)
+        else:
+            self._read(a)
+        self._float_operand(a)
+        if len(self.o_code) >= self.max_ops:
+            raise TensorError("OVERFLOW", "plan.ops", "plan op count exceeds max_ops")
+        d: int = self._depth_after(a, b)
+        empty: list[int] = []
+        dst: int = self._new_value(V_SCALAR, dtype_name(self.v_dtype[a]), empty, self.n_scalars, d, True)
+        self.n_scalars = self.n_scalars + 1
+        self._push_op(code, a, b, dst, 0.0)
+        return dst
+
+    def sum(self, a: int) -> int:
+        """Return a new scalar value: the f64-accumulated sum of a (row-major order)."""
+        return self._reduce(OP_SUM, a, -1)
+
+    def dot(self, a: int, b: int) -> int:
+        """Return a new scalar value: the f64-accumulated dot product of a and b."""
+        return self._reduce(OP_DOT, a, b)
+
+    def full(self, dtype: str, shape: list[int], value: float) -> int:
+        """Return a new temp value with every element set to value (f32/f64)."""
+        self._open()
+        self._declared(dtype, shape)
+        if not dtype_is_float(dtype):
+            raise TensorError("UNSUPPORTED", "op.dtype", "fill needs f32 or f64")
+        if len(self.o_code) >= self.max_ops:
+            raise TensorError("OVERFLOW", "plan.ops", "plan op count exceeds max_ops")
+        d: int = self._depth_after(-1, -1)
+        dst: int = self._new_value(V_TEMP, dtype, shape, self.n_temps, d, True)
+        self.n_temps = self.n_temps + 1
+        self._push_op(OP_FILL, -1, -1, dst, value)
+        return dst
+
+    def store(self, src: int, out: int) -> None:
+        """Copy tensor value src into output out (same dtype and shape; byte-exact; once per output)."""
+        self._open()
+        self._read(src)
+        self._check_value(out)
+        if self.v_kind[out] != V_OUTPUT:
+            raise TensorError("INVALID_INPUT", "plan.store_target", "store target must be an output")
+        if self.v_defined[out] != 0:
+            raise TensorError("INVALID_INPUT", "plan.output_rewritten", "output is already written")
+        if self.v_dtype[src] != self.v_dtype[out]:
+            raise TensorError("INVALID_INPUT", "dtype.mismatch", "operand dtypes differ")
+        if not self._same_shape(src, out):
+            raise TensorError("INVALID_INPUT", "shape.mismatch", "operand shapes differ")
+        if len(self.o_code) >= self.max_ops:
+            raise TensorError("OVERFLOW", "plan.ops", "plan op count exceeds max_ops")
+        d: int = self._depth_after(src, -1)
+        self.v_depth[out] = d
+        self.v_defined[out] = 1
+        self._push_op(OP_COPY, src, -1, out, 0.0)
+
+    def seal(self) -> None:
+        """Freeze the plan. Every output must have been written. Idempotent."""
+        if self.sealed:
+            return
+        if len(self.o_code) == 0:
+            raise TensorError("INVALID_INPUT", "plan.empty", "plan has no ops")
+        for v in range(len(self.v_kind)):
+            if self.v_kind[v] == V_OUTPUT and self.v_defined[v] == 0:
+                raise TensorError("INVALID_INPUT", "plan.output_unwritten", "an output is never written")
+        self.sealed = True
+
+    # ---- queries -----------------------------------------------------
+    def op_count(self) -> int:
+        """Return the number of op nodes."""
+        return len(self.o_code)
+
+    def depth(self) -> int:
+        """Return the longest dependency chain, counted in ops."""
+        d: int = 0
+        for x in self.v_depth:
+            if x > d:
+                d = x
+        return d
+
+    def dtype_of(self, vid: int) -> str:
+        """Return the dtype string of a value."""
+        self._check_value(vid)
+        return dtype_name(self.v_dtype[vid])
+
+    def fill_value(self, k: int) -> float:
+        """Return the constant of fill op k (0.0 for other ops)."""
+        return self.o_value[k].value
+
+    def value_count(self) -> int:
+        """Return the number of declared values."""
+        return len(self.v_kind)

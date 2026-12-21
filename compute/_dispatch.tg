@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Dispatcher: pick a backend for a plan from measured BackendDesc claims.
+
+Only backends with an executor in this module can run. In this version that
+is the CPU scalar reference backend alone. A descriptor for any other kind
+(gpu, npu, or another cpu subtype) can be registered and reasoned about, but
+selecting it raises UNSUPPORTED/backend.no_executor: nothing is ever run on
+the CPU while being reported as an accelerator."""
+
+from tensor import TensorError, TensorDesc
+from ._backend import BackendDesc, contract_dispatchable, kernel_ready, copy_backend_desc
+from ._plan import ExecutionPlan, op_name
+from ._cpu import CpuReferenceBackend, ExecResult, CPU_BACKEND_ID
+
+
+def _op_dtype(plan: ExecutionPlan, k: int) -> str:
+    a: int = plan.o_a[k]
+    if a >= 0:
+        return plan.dtype_of(a)
+    return plan.dtype_of(plan.o_dst[k])
+
+
+def _lower(s: str) -> str:
+    out: str = ""
+    for i in range(len(s)):
+        c: int = ord(s[i])
+        if c >= 65 and c <= 90:
+            out = out + chr(c + 32)
+        else:
+            out = out + s[i]
+    return out
+
+
+class Dispatcher:
+    """Holds the node's BackendDescs (moved in) and the CPU reference executor."""
+
+    descs: list[BackendDesc]
+    cpu: CpuReferenceBackend
+
+    def __init__(self) -> None:
+        self.descs = []
+        self.cpu = CpuReferenceBackend()
+
+    def register(self, d: BackendDesc) -> None:
+        """Add a copy of a descriptor. Ids must be unique and at most one may be reference=true
+        (MALFORMED/backend.duplicate_id, backend.reference)."""
+        for x in self.descs:
+            if x.backend_id == d.backend_id:
+                raise TensorError("MALFORMED", "backend.duplicate_id", "backend id already registered")
+            if x.reference and d.reference:
+                raise TensorError("MALFORMED", "backend.reference", "only one reference backend per node")
+        if d.reference and d.kind != "cpu":
+            raise TensorError("MALFORMED", "backend.reference", "the reference backend must be a cpu backend")
+        c: BackendDesc = copy_backend_desc(d)
+        self.descs.append(c)
+
+    def backend_count(self) -> int:
+        """Return the number of registered descriptors."""
+        return len(self.descs)
+
+    def _plan_ok(self, d: BackendDesc, plan: ExecutionPlan, eligible: bool) -> str:
+        # Return "" if d can take every op of plan, else the first blocking claim status.
+        if not d.claims.available.verified():
+            return d.claims.available.status
+        for k in range(plan.op_count()):
+            op: str = op_name(plan.o_code[k])
+            dt: str = _op_dtype(plan, k)
+            ok: bool = False
+            if eligible:
+                ok = contract_dispatchable(d, op, dt, False)
+            else:
+                ok = kernel_ready(d, op, dt)
+            if not ok:
+                st: str = d.op_status(op, dt)
+                if st == "VERIFIED":
+                    st = d.dtype_status(dt)
+                if st == "VERIFIED":
+                    st = d.claims.inference.status
+                return st
+        return ""
+
+    def select(self, plan: ExecutionPlan, eligible: bool) -> str:
+        """Return the first registered backend id that can run every op of plan.
+
+        eligible=False uses kernel_ready (available + op + dtype VERIFIED), enough
+        to run kernel plans locally. eligible=True uses the full contract rule,
+        which also needs model-level inference parity. If none qualifies, raise
+        CAPABILITY_UNVERIFIED/backend.<status> for the first backend."""
+        if len(self.descs) == 0:
+            raise TensorError("CAPABILITY_UNVERIFIED", "backend.not_probed", "no backend is registered")
+        first: str = ""
+        for d in self.descs:
+            st: str = self._plan_ok(d, plan, eligible)
+            if len(st) == 0:
+                return d.backend_id
+            if len(first) == 0:
+                first = st
+        raise TensorError("CAPABILITY_UNVERIFIED", "backend." + _lower(first), "no backend has VERIFIED claims for this plan")
+
+    def dispatch(self, plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[TensorDesc],
+                 eligible: bool) -> ExecResult:
+        """Select a backend and run the plan on it. Only cpu-scalar-ref has an executor."""
+        bid: str = self.select(plan, eligible)
+        if bid != CPU_BACKEND_ID:
+            raise TensorError("UNSUPPORTED", "backend.no_executor", "selected backend has no executor in tigr_compute")
+        return self.cpu.submit(plan, inputs, outputs)

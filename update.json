@@ -1,0 +1,17 @@
+{
+  "name": "tigr_compute",
+  "description": "Backend capability claims, bounded execution plans, a synchronous CPU scalar reference backend and claim-based dispatch for TANN contract v1, on tigr_tensor.",
+  "summary": "Contract-v1 BackendDesc/Claim probing, op-DAG execution plans and a cpu-scalar-ref backend over tigr_tensor kernels; no GPU/NPU/SIMD acceleration.",
+  "domain": "math-data",
+  "use_when": "Run small tensor op plans on the CPU reference backend and report measured backend capability claims.",
+  "keywords": ["compute", "backend", "dispatch", "execution-plan", "capability", "claim", "fence", "cpu"],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "compute"
+  ],
+  "dependencies": [
+    "tigr_tensor"
+  ],
+  "verified_targets": []
+}

@@ -1,0 +1,469 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""CPU scalar reference backend ("cpu-scalar-ref").
+
+Every op runs through tigr_tensor's scalar kernels (add, mul, sum_f, dot,
+fill_f, copy_tensor): one mem.read_*/mem.write_* per element, single
+thread, no SIMD, no bulk float IO, no GPU or NPU. It is the reference
+oracle that other backends must later match, not an accelerator."""
+
+from tensor import TensorError, TensorDesc, Arena, add, mul, sum_f, dot, fill_f, copy_tensor
+from tensor import check_dtype, from_list_f, to_list_f, from_list_i, to_list_i, tensor_empty
+from ._claim import Claim, Measurement, ProbeEvidence, claim_from_probe
+from ._backend import BackendDesc
+from ._fence import Fence, fence_issue, fence_complete
+from ._plan import ExecutionPlan, PlanLimits, V_INPUT, V_OUTPUT, V_TEMP, V_SCALAR
+from ._plan import OP_ADD, OP_MUL, OP_SUM, OP_DOT, OP_COPY, OP_FILL
+from tensor import MAX_RANK
+
+CPU_BACKEND_ID: str = "cpu-scalar-ref"
+_jobs: list[int] = [0]
+
+
+class ErrorInfo:
+    """Contract Error fields of a FAILED result ("" when the run completed)."""
+
+    code: str
+    detail: str
+    safe_message: str
+
+    def __init__(self) -> None:
+        self.code = ""
+        self.detail = ""
+        self.safe_message = ""
+
+
+class ExecResult:
+    """Outcome of one submit. status is COMPLETED or FAILED; a failure carries the
+    contract Error fields in error. scalars[k] is the k-th sum/dot value of the plan.
+
+    Kept at 8 fields: DaoMai 0.2.36 --strict native leaks a 9+ field instance
+    that has a list[float] or class field (F02 report)."""
+
+    backend_id: str
+    job_id: str
+    status: str
+    error: ErrorInfo
+    scalars: list[float]
+    ops_executed: int
+    peak_temp_bytes: int
+    fence: Fence
+
+    def __init__(self, job_id: str, fence: Fence) -> None:
+        self.backend_id = CPU_BACKEND_ID
+        self.job_id = job_id
+        self.status = "COMPLETED"
+        self.error = ErrorInfo()
+        self.scalars = []
+        self.ops_executed = 0
+        self.peak_temp_bytes = 0
+        self.fence = fence
+
+    def ok(self) -> bool:
+        """Return True if every op ran."""
+        return self.status == "COMPLETED"
+
+
+def _shape_matches(plan: ExecutionPlan, v: int, t: TensorDesc) -> bool:
+    if plan.v_rank[v] != len(t.shape):
+        return False
+    for i in range(plan.v_rank[v]):
+        if plan.v_shape[v * MAX_RANK + i] != t.shape[i]:
+            return False
+    return True
+
+
+def _overlap(a: TensorDesc, b: TensorDesc) -> bool:
+    if a.buffer_id != b.buffer_id:
+        return False
+    return a.byte_offset < b.byte_offset + b.span_bytes() and b.byte_offset < a.byte_offset + a.span_bytes()
+
+
+def _value_bytes(plan: ExecutionPlan, v: int) -> int:
+    n: int = check_dtype(plan.dtype_of(v))
+    for i in range(plan.v_rank[v]):
+        n = n * plan.v_shape[v * MAX_RANK + i]
+    return n
+
+
+def _temp_released_at(plan: ExecutionPlan, v: int, k: int) -> bool:
+    return plan.v_kind[v] == V_TEMP and plan.v_last_use[v] == k
+
+
+def estimate_temp_bytes(plan: ExecutionPlan) -> int:
+    """Peak logical bytes of temps alive at once, freeing each temp after its last use.
+    (tigr_tensor adds up to alignment-1 bytes per allocation; that is not counted.)"""
+    live: int = 0
+    peak: int = 0
+    for k in range(plan.op_count()):
+        dst: int = plan.o_dst[k]
+        if plan.v_kind[dst] == V_TEMP:
+            live = live + _value_bytes(plan, dst)
+            if live > peak:
+                peak = live
+        a: int = plan.o_a[k]
+        b: int = plan.o_b[k]
+        if a >= 0 and _temp_released_at(plan, a, k):
+            live = live - _value_bytes(plan, a)
+        if b >= 0 and b != a and _temp_released_at(plan, b, k):
+            live = live - _value_bytes(plan, b)
+        if dst != a and dst != b and _temp_released_at(plan, dst, k):
+            live = live - _value_bytes(plan, dst)
+    return peak
+
+
+def _run_ops(plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[TensorDesc], arena: Arena,
+             vals: list[TensorDesc], pos: list[int], res: ExecResult, sens: str) -> None:
+    # Borrow every binding as a view: the caller's tensors then refuse close()
+    # (RESOURCE_BUSY) until the job arena releases the views.
+    for v in range(plan.value_count()):
+        kind: int = plan.v_kind[v]
+        idx: int = plan.v_index[v]
+        if kind == V_INPUT:
+            vals.append(arena.view(inputs[idx], inputs[idx].shape, inputs[idx].strides,
+                                   inputs[idx].byte_offset, False))
+            pos[v] = len(vals) - 1
+        elif kind == V_OUTPUT:
+            vals.append(arena.view(outputs[idx], outputs[idx].shape, outputs[idx].strides,
+                                   outputs[idx].byte_offset, True))
+            pos[v] = len(vals) - 1
+    live: int = 0
+    for k in range(plan.op_count()):
+        code: int = plan.o_code[k]
+        a: int = plan.o_a[k]
+        b: int = plan.o_b[k]
+        dst: int = plan.o_dst[k]
+        if plan.v_kind[dst] == V_TEMP:
+            vals.append(arena.tensor(plan.dtype_of(dst), plan.shape_of(dst), sens))
+            pos[dst] = len(vals) - 1
+            live = live + _value_bytes(plan, dst)
+            if live > res.peak_temp_bytes:
+                res.peak_temp_bytes = live
+        if code == OP_ADD:
+            add(vals[pos[a]], vals[pos[b]], vals[pos[dst]])
+        elif code == OP_MUL:
+            mul(vals[pos[a]], vals[pos[b]], vals[pos[dst]])
+        elif code == OP_SUM:
+            res.scalars[plan.v_index[dst]] = sum_f(vals[pos[a]])
+        elif code == OP_DOT:
+            res.scalars[plan.v_index[dst]] = dot(vals[pos[a]], vals[pos[b]])
+        elif code == OP_COPY:
+            copy_tensor(vals[pos[a]], vals[pos[dst]])
+        else:
+            fv: float = plan.fill_value(k)
+            fill_f(vals[pos[dst]], fv)
+        # Release temps after their last use to bound the workspace.
+        if a >= 0 and _temp_released_at(plan, a, k):
+            vals[pos[a]].close()
+            live = live - _value_bytes(plan, a)
+        if b >= 0 and b != a and _temp_released_at(plan, b, k):
+            vals[pos[b]].close()
+            live = live - _value_bytes(plan, b)
+        if dst != a and dst != b and _temp_released_at(plan, dst, k):
+            vals[pos[dst]].close()
+            live = live - _value_bytes(plan, dst)
+        res.ops_executed = res.ops_executed + 1
+
+
+class CpuReferenceBackend:
+    """The node's single reference CPU backend. No state besides counters."""
+
+    backend_id: str
+    submitted: int
+    probe_checks: int
+    probe_failures: int
+
+    def __init__(self) -> None:
+        self.backend_id = CPU_BACKEND_ID
+        self.submitted = 0
+        self.probe_checks = 0
+        self.probe_failures = 0
+
+    def validate(self, plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[TensorDesc]) -> None:
+        """Check a sealed plan against its bindings before anything is allocated.
+
+        Liveness is re-read from tigr_tensor's registry (ADR 0004). An output
+        must not overlap any input or another output (conservative byte-interval
+        test, INVALID_INPUT/plan.io_alias), so op order never changes results."""
+        if not plan.sealed:
+            raise TensorError("INVALID_INPUT", "plan.unsealed", "plan must be sealed before submit")
+        if len(inputs) != plan.n_inputs or len(outputs) != plan.n_outputs:
+            raise TensorError("INVALID_INPUT", "plan.binding_count", "binding count differs from the plan")
+        for v in range(plan.value_count()):
+            kind: int = plan.v_kind[v]
+            if kind == V_INPUT or kind == V_OUTPUT:
+                idx: int = plan.v_index[v]
+                if kind == V_INPUT:
+                    inputs[idx].check_open()
+                    if inputs[idx].dtype != plan.dtype_of(v):
+                        raise TensorError("INVALID_INPUT", "plan.binding_dtype", "bound tensor dtype differs from the plan")
+                    if not _shape_matches(plan, v, inputs[idx]):
+                        raise TensorError("INVALID_INPUT", "plan.binding_shape", "bound tensor shape differs from the plan")
+                else:
+                    outputs[idx].check_write()
+                    if outputs[idx].dtype != plan.dtype_of(v):
+                        raise TensorError("INVALID_INPUT", "plan.binding_dtype", "bound tensor dtype differs from the plan")
+                    if not _shape_matches(plan, v, outputs[idx]):
+                        raise TensorError("INVALID_INPUT", "plan.binding_shape", "bound tensor shape differs from the plan")
+        for v2 in range(plan.value_count()):
+            if plan.v_kind[v2] == V_TEMP and _value_bytes(plan, v2) > 4294967296:
+                raise TensorError("OVERFLOW", "buffer.byte_len", "a temp exceeds max_allocation_bytes")
+        for i in range(len(outputs)):
+            for j in range(len(inputs)):
+                if _overlap(outputs[i], inputs[j]):
+                    raise TensorError("INVALID_INPUT", "plan.io_alias", "an output overlaps an input")
+            for k in range(i + 1, len(outputs)):
+                if _overlap(outputs[i], outputs[k]):
+                    raise TensorError("INVALID_INPUT", "plan.io_alias", "two outputs overlap")
+
+    def estimate(self, plan: ExecutionPlan) -> int:
+        """Return the peak temp workspace in logical bytes (see estimate_temp_bytes)."""
+        return estimate_temp_bytes(plan)
+
+    def submit(self, plan: ExecutionPlan, inputs: list[TensorDesc], outputs: list[TensorDesc]) -> ExecResult:
+        """Run the plan now, in op order, on this thread; return a result whose fence is signaled.
+
+        Binding errors raise before any allocation. A host allocation failure
+        while running (NO_CAPACITY from mem.alloc) raises TensorError and leaves
+        the job arena open, so the bound tensors keep a live view; this is a known
+        gap until the ARM try/except compiler gap is fixed. status is COMPLETED on
+        return; FAILED and error are reserved for that future path."""
+        self.validate(plan, inputs, outputs)
+        self.submitted = self.submitted + 1
+        _jobs[0] = _jobs[0] + 1
+        job_id: str = "job." + CPU_BACKEND_ID + "." + str(_jobs[0])
+        fv: int = fence_issue()
+        res: ExecResult = ExecResult(job_id, Fence(fv, CPU_BACKEND_ID))
+        for s in range(plan.n_scalars):
+            res.scalars.append(0.0)
+        sens: str = "public"
+        for t in inputs:
+            if t.buffer().sensitivity == "request_scoped":
+                sens = "request_scoped"
+        arena: Arena = Arena(job_id)
+        vals: list[TensorDesc] = []
+        pos: list[int] = []
+        for v in range(plan.value_count()):
+            pos.append(-1)
+        # No try/except here: with one, DaoMai 0.2.36 fails the ARM64/ARMv7 build of
+        # this function ("value is undefined", F02 report). validate() pre-checks
+        # everything a kernel can reject, so only a host allocation failure
+        # (NO_CAPACITY) can still raise mid-run; it propagates to the caller and the
+        # job arena is then left open (documented gap).
+        _run_ops(plan, inputs, outputs, arena, vals, pos, res, sens)
+        arena.close()
+        fence_complete(fv)
+        return res
+
+    def probe(self, ev: ProbeEvidence) -> BackendDesc:
+        """Measure this backend on this binary and return its BackendDesc.
+
+        Every op is run through submit() on hand-derived vectors per dtype; a
+        claim is VERIFIED only if its checks passed AND ev names the hashed
+        native artifact and compiler commit (otherwise NOT_PROBED). Model-level
+        inference parity and backward are not probed here (NOT_PROBED)."""
+        f64r: list[bool] = _probe_float(self, "f64")
+        f32r: list[bool] = _probe_float(self, "f32")
+        i32ok: bool = _probe_int_copy(self, "i32")
+        i64ok: bool = _probe_int_copy(self, "i64")
+        u8ok: bool = _probe_int_copy(self, "u8")
+        ran: bool = f64r[6] and f32r[6]
+        float_ok: bool = ran
+        for i in range(6):
+            float_ok = float_ok and f64r[i] and f32r[i]
+        checks: list[bool] = []
+        for x in f64r:
+            checks.append(x)
+        for y in f32r:
+            checks.append(y)
+        checks.append(i32ok)
+        checks.append(i64ok)
+        checks.append(u8ok)
+        self.probe_checks = len(checks)
+        self.probe_failures = 0
+        for c in checks:
+            if not c:
+                self.probe_failures = self.probe_failures + 1
+        reason: str = ""
+        avail: Claim = claim_from_probe(ran, ev)
+        if not avail.verified():
+            if ran and float_ok:
+                reason = "probe checks passed but were not run from a hashed native artifact"
+            elif ran:
+                reason = "probe ran but some op checks failed"
+            else:
+                reason = "probe plans did not complete"
+        d: BackendDesc = BackendDesc(CPU_BACKEND_ID, "cpu", "scalar", True, ev.runtime_version,
+                                     avail, Claim("NOT_PROBED", "probe"), Claim("NOT_PROBED", "probe"),
+                                     claim_from_probe(float_ok, ev), Measurement("UNKNOWN", "bytes"),
+                                     Claim("NOT_PROBED", "probe"), reason)
+        f64all: bool = f64r[0] and f64r[1] and f64r[2] and f64r[3] and f64r[4] and f64r[5] and f64r[6]
+        f32all: bool = f32r[0] and f32r[1] and f32r[2] and f32r[3] and f32r[4] and f32r[5] and f32r[6]
+        # Claims are bound to locals before the call: a temporary class argument
+        # to a borrowed parameter is never dropped under --strict (F02 report).
+        c_f32: Claim = claim_from_probe(f32all, ev)
+        d.add_dtype("f32", c_f32)
+        c_f64: Claim = claim_from_probe(f64all, ev)
+        d.add_dtype("f64", c_f64)
+        c_i32: Claim = claim_from_probe(i32ok, ev)
+        d.add_dtype("i32", c_i32)
+        c_i64: Claim = claim_from_probe(i64ok, ev)
+        d.add_dtype("i64", c_i64)
+        c_u8: Claim = claim_from_probe(u8ok, ev)
+        d.add_dtype("u8", c_u8)
+        names: list[str] = []
+        names.append("add")
+        names.append("mul")
+        names.append("sum")
+        names.append("dot")
+        names.append("copy")
+        names.append("fill")
+        for i in range(6):
+            _add_op_claim(d, names[i], "f32", "f64", f32r[i] and f32r[6], ev)
+            _add_op_claim(d, names[i], "f64", "f64", f64r[i] and f64r[6], ev)
+        _add_op_claim(d, "copy", "i32", "i32", i32ok, ev)
+        _add_op_claim(d, "copy", "i64", "i64", i64ok, ev)
+        _add_op_claim(d, "copy", "u8", "u8", u8ok, ev)
+        return d
+
+
+def _add_op_claim(d: BackendDesc, op: str, dtype: str, accum: str, passed: bool, ev: ProbeEvidence) -> None:
+    c: Claim = claim_from_probe(passed, ev)
+    d.add_op(op, dtype, accum, MAX_RANK, c)
+
+
+def _eq(got: list[float], want: list[float]) -> bool:
+    if len(got) != len(want):
+        return False
+    for i in range(len(got)):
+        if got[i] != want[i]:
+            return False
+    return True
+
+
+def _probe_float(be: CpuReferenceBackend, dtype: str) -> list[bool]:
+    """Return [add, mul, sum, dot, copy, fill, ran] for one float dtype.
+
+    Vectors (hand-derived): a = [1.5, -2, 0.25, 4, 4097, 2^24], b = [0.5, 3, -0.75, 2, 4097, 1].
+    a+b last element: f64 16777217, f32 16777216 (2^24+1 ties to even).
+    a*b element 4: f64 16785409, f32 16785408 (4097^2 = 2^24+8193 ties to even).
+    sum(a) = 16781316.75 and dot(a,b) = 33562627.5625 for both (f64 accumulation)."""
+    out: list[bool] = []
+    for i in range(7):
+        out.append(False)
+    shape: list[int] = []
+    shape.append(6)
+    p: ExecutionPlan = ExecutionPlan("plan.probe." + dtype, PlanLimits(16, 4, 1))
+    va: int = p.declare_input(dtype, shape)
+    vb: int = p.declare_input(dtype, shape)
+    o_add: int = p.declare_output(dtype, shape)
+    o_mul: int = p.declare_output(dtype, shape)
+    o_copy: int = p.declare_output(dtype, shape)
+    o_fill: int = p.declare_output(dtype, shape)
+    t_add: int = p.add(va, vb)
+    p.store(t_add, o_add)
+    t_mul: int = p.mul(va, vb)
+    p.store(t_mul, o_mul)
+    p.sum(va)
+    p.dot(va, vb)
+    p.store(va, o_copy)
+    t_fill: int = p.full(dtype, shape, 7.25)
+    p.store(t_fill, o_fill)
+    p.seal()
+    ins: list[TensorDesc] = []
+    outs: list[TensorDesc] = []
+    ins.append(tensor_empty(dtype, shape, "probe.cpu"))
+    ins.append(tensor_empty(dtype, shape, "probe.cpu"))
+    for i in range(4):
+        outs.append(tensor_empty(dtype, shape, "probe.cpu"))
+    av: list[float] = []
+    av.append(1.5)
+    av.append(-2.0)
+    av.append(0.25)
+    av.append(4.0)
+    av.append(4097.0)
+    av.append(16777216.0)
+    bv: list[float] = []
+    bv.append(0.5)
+    bv.append(3.0)
+    bv.append(-0.75)
+    bv.append(2.0)
+    bv.append(4097.0)
+    bv.append(1.0)
+    from_list_f(ins[0], av)
+    from_list_f(ins[1], bv)
+    r: ExecResult = be.submit(p, ins, outs)
+    if r.ok() and r.fence.signaled():
+        out[6] = True
+        want_add: list[float] = []
+        want_add.append(2.0)
+        want_add.append(1.0)
+        want_add.append(-0.5)
+        want_add.append(6.0)
+        want_add.append(8194.0)
+        want_mul: list[float] = []
+        want_mul.append(0.75)
+        want_mul.append(-6.0)
+        want_mul.append(-0.1875)
+        want_mul.append(8.0)
+        if dtype == "f32":
+            want_add.append(16777216.0)
+            want_mul.append(16785408.0)
+        else:
+            want_add.append(16777217.0)
+            want_mul.append(16785409.0)
+        want_mul.append(16777216.0)
+        want_fill: list[float] = []
+        for i in range(6):
+            want_fill.append(7.25)
+        out[0] = _eq(to_list_f(outs[0]), want_add)
+        out[1] = _eq(to_list_f(outs[1]), want_mul)
+        out[2] = r.scalars[0] == 16781316.75
+        out[3] = r.scalars[1] == 33562627.5625
+        out[4] = _eq(to_list_f(outs[2]), av)
+        out[5] = _eq(to_list_f(outs[3]), want_fill)
+    for t in ins:
+        t.close()
+    for t2 in outs:
+        t2.close()
+    return out
+
+
+def _probe_int_copy(be: CpuReferenceBackend, dtype: str) -> bool:
+    """Copy limit values of an integer dtype through a one-op plan and compare exactly."""
+    vals: list[int] = []
+    if dtype == "i32":
+        vals.append(-2147483648)
+        vals.append(2147483647)
+        vals.append(-1)
+    elif dtype == "i64":
+        vals.append(-9007199254740991)
+        vals.append(9007199254740991)
+        vals.append(-1)
+    else:
+        vals.append(0)
+        vals.append(127)
+        vals.append(255)
+    shape: list[int] = []
+    shape.append(3)
+    p: ExecutionPlan = ExecutionPlan("plan.probe.copy." + dtype, PlanLimits(4, 2, 1))
+    vi: int = p.declare_input(dtype, shape)
+    vo: int = p.declare_output(dtype, shape)
+    p.store(vi, vo)
+    p.seal()
+    ins: list[TensorDesc] = []
+    outs: list[TensorDesc] = []
+    ins.append(tensor_empty(dtype, shape, "probe.cpu"))
+    outs.append(tensor_empty(dtype, shape, "probe.cpu"))
+    from_list_i(ins[0], vals)
+    r: ExecResult = be.submit(p, ins, outs)
+    ok: bool = r.ok()
+    if ok:
+        got: list[int] = to_list_i(outs[0])
+        for i in range(3):
+            if got[i] != vals[i]:
+                ok = False
+    for t in ins:
+        t.close()
+    for t2 in outs:
+        t2.close()
+    return ok
