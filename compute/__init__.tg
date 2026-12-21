@@ -11,3 +11,4 @@ from ._cpu import CpuReferenceBackend, ExecResult, ErrorInfo, CPU_BACKEND_ID, es
 from ._dispatch import Dispatcher
 from ._npu import NPU_BACKEND_ID, NPU_UNAVAILABLE_REASON, probe_npu
 from ._matmul import matmul_tiled
+from ._vulkan import VULKAN_BACKEND_ID, VULKAN_COMPUTE_DISPATCH_BLOCKER, build_vulkan_backend_desc, probe_vulkan_instance

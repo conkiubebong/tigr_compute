@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Vulkan instance/device enumeration (B02) on top of real vulkan-1.dll calls.
+
+Two capabilities are tracked, each its own Claim, reusing the existing
+BackendDesc/BackendClaims shape (tensor-backend.md section 5) even though
+this descriptor has no tensor-op executor yet (ops/dtypes stay empty; no
+Dispatcher ever selects it, same as _npu.tg's honest-absence pattern):
+
+- claims.available  -> feature gpu.vulkan_instance_enum: vkCreateInstance,
+  vkEnumeratePhysicalDevices and vkGetPhysicalDeviceProperties all succeeded
+  and were read back. VERIFIED only from a hashed native artifact with a
+  compiler commit (claim_from_probe, same rule _cpu.tg's probe() uses).
+- claims.inference  -> feature gpu.vulkan_compute_dispatch: running an actual
+  compute pipeline/shader and reading back its output. Always BLOCKED here:
+  this host has no SPIR-V compiler toolchain (no glslc/glslangValidator/
+  VulkanSDK), so no shader module can be built to dispatch. This is a
+  tooling gap, not a language/FFI gap: vkCreateInstance etc. above are
+  reached with zero compiler changes.
+
+probe_vulkan_instance() is the ONLY function in this module that calls
+@extern("C", dll="vulkan-1.dll"). It must run only from a native build
+(`daomai build ... --target windows-x64`); calling it under `daomai run`
+raises "ExternCall is not supported in the evaluator" at the first call.
+build_vulkan_backend_desc() is pure (no FFI, no mem.*) and is what the
+interpreter-run tests exercise."""
+
+import mem
+
+from ._claim import Claim, Measurement, ProbeEvidence, claim_from_probe
+from ._backend import BackendDesc
+
+VULKAN_BACKEND_ID: str = "gpu-vulkan-instance"
+VK_API_VERSION_1_0: int = 4194304  # VK_MAKE_API_VERSION(0,1,0,0) = (1<<22)
+VK_STRUCTURE_TYPE_APPLICATION_INFO: int = 0
+VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: int = 1
+VK_SUCCESS: int = 0
+
+VULKAN_COMPUTE_DISPATCH_BLOCKER: str = (
+    "no SPIR-V compiler toolchain on this host (no glslc, glslangValidator "
+    "or VulkanSDK install); vkCreateComputePipelines needs a real SPIR-V "
+    "shader module, which nothing on this host can produce, so no compute "
+    "pipeline was created and no vkCmdDispatch was run. This is a tooling "
+    "gap, not a language/FFI gap: vkCreateInstance/vkEnumeratePhysicalDevices/"
+    "vkGetPhysicalDeviceProperties above are reached through DaoMai's @extern "
+    "FFI with zero compiler changes."
+)
+
+
+def build_vulkan_backend_desc(ev: ProbeEvidence, enum_ok: bool) -> BackendDesc:
+    """Wrap an already-observed probe outcome into a BackendDesc. Pure: takes
+    no address and calls no FFI/mem function, so it is safe under `daomai run`
+    and is what tests/test_vulkan.tg exercises."""
+    available: Claim = claim_from_probe(enum_ok, ev)
+    dispatch: Claim = Claim("BLOCKED", "probe", ev.evidence_ref, "", "", VULKAN_COMPUTE_DISPATCH_BLOCKER)
+    unavailable: str = ""
+    if not enum_ok:
+        unavailable = "vkCreateInstance/vkEnumeratePhysicalDevices did not complete; see evidence_ref"
+    return BackendDesc(VULKAN_BACKEND_ID, "gpu", "vulkan-instance-enum", False, ev.runtime_version,
+                       available, dispatch, Claim("NOT_PROBED", "probe"), Claim("NOT_PROBED", "probe"),
+                       Measurement("UNKNOWN", "bytes"), Claim("NOT_PROBED", "probe"), unavailable)
+
+
+@extern("C", dll="vulkan-1.dll")
+def vkCreateInstance(create_info: int, allocator: int, instance_out: int) -> i32:
+    pass
+
+
+@extern("C", dll="vulkan-1.dll")
+def vkEnumeratePhysicalDevices(instance: int, count: list[u32], devices: list[int]) -> i32:
+    pass
+
+
+@extern("C", dll="vulkan-1.dll")
+def vkGetPhysicalDeviceProperties(device: int, props: int) -> None:
+    pass
+
+
+@extern("C", dll="vulkan-1.dll")
+def vkDestroyInstance(instance: int, allocator: int) -> None:
+    pass
+
+
+def _alloc_cstr(s: str) -> int:
+    """Copy a NUL-terminated UTF-8 string into a fresh mem.alloc block and
+    return its address. list[u8] is narrower than mem.address_of's 8-byte
+    element requirement, so the bytes are copied one at a time instead."""
+    buf: list[u8] = s.encode_utf8z()
+    addr: int = mem.alloc(len(buf))
+    i: int = 0
+    while i < len(buf):
+        mem.write_u8(addr + i, int(buf[i]))
+        i += 1
+    return addr
+
+
+def _read_cstr(addr: int, max_len: int) -> str:
+    """Read a NUL-terminated byte string out of raw memory (native only)."""
+    out: str = ""
+    i: int = 0
+    while i < max_len:
+        b: int = mem.read_u8(addr + i)
+        if b == 0:
+            break
+        out = out + chr(b)
+        i += 1
+    return out
+
+
+def probe_vulkan_instance(ev: ProbeEvidence) -> BackendDesc:
+    """Native-only: real vkCreateInstance/vkEnumeratePhysicalDevices/
+    vkGetPhysicalDeviceProperties/vkDestroyInstance calls against
+    vulkan-1.dll. Prints the decoded device(s) as evidence. Never call this
+    under `daomai run`.
+
+    VkApplicationInfo (48 bytes) and VkInstanceCreateInfo (64 bytes) are
+    built by hand in mem.alloc blocks at the real Vulkan 1.0 x64 offsets
+    (8-byte pointer fields 8-byte aligned, as the C ABI requires)."""
+    app_name: int = _alloc_cstr("tigr_compute vulkan probe")
+    engine_name: int = _alloc_cstr("none")
+
+    app_info: int = mem.alloc(48)
+    mem.write_u32(app_info, VK_STRUCTURE_TYPE_APPLICATION_INFO)   # sType, offset 0
+    mem.write_u64(app_info + 8, 0)                                # pNext
+    mem.write_u64(app_info + 16, app_name)                        # pApplicationName
+    mem.write_u32(app_info + 24, 1)                               # applicationVersion
+    mem.write_u64(app_info + 32, engine_name)                     # pEngineName
+    mem.write_u32(app_info + 40, 0)                               # engineVersion
+    mem.write_u32(app_info + 44, VK_API_VERSION_1_0)              # apiVersion
+
+    create_info: int = mem.alloc(64)
+    mem.write_u32(create_info, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)  # sType, offset 0
+    mem.write_u64(create_info + 8, 0)                             # pNext
+    mem.write_u32(create_info + 16, 0)                            # flags
+    mem.write_u64(create_info + 24, app_info)                     # pApplicationInfo
+    mem.write_u32(create_info + 32, 0)                            # enabledLayerCount
+    mem.write_u64(create_info + 40, 0)                            # ppEnabledLayerNames
+    mem.write_u32(create_info + 48, 0)                            # enabledExtensionCount
+    mem.write_u64(create_info + 56, 0)                            # ppEnabledExtensionNames
+
+    instance_out: int = mem.alloc(8)
+    create_result: i32 = vkCreateInstance(create_info, 0, instance_out)
+    mem.free(app_name)
+    mem.free(engine_name)
+    mem.free(app_info)
+    mem.free(create_info)
+
+    if int(create_result) != VK_SUCCESS:
+        mem.free(instance_out)
+        print("VULKAN_CREATE_INSTANCE_FAILED", int(create_result))
+        return build_vulkan_backend_desc(ev, False)
+
+    instance: int = mem.read_u64(instance_out)
+    mem.free(instance_out)
+
+    count_buf: list[u32] = [u32(0)]
+    no_devices: list[int] = []
+    vkEnumeratePhysicalDevices(instance, count_buf, no_devices)
+    count: int = int(count_buf[0])
+    devices: list[int] = []
+    i: int = 0
+    while i < count:
+        devices.append(0)
+        i += 1
+    if count > 0:
+        vkEnumeratePhysicalDevices(instance, count_buf, devices)
+    print("VULKAN_DEVICE_COUNT", count)
+
+    j: int = 0
+    while j < count:
+        props: int = mem.alloc(2048)
+        vkGetPhysicalDeviceProperties(devices[j], props)
+        api_version: int = mem.read_u32(props)
+        driver_version: int = mem.read_u32(props + 4)
+        vendor_id: int = mem.read_u32(props + 8)
+        device_id: int = mem.read_u32(props + 12)
+        device_type: int = mem.read_i32(props + 16)
+        name: str = _read_cstr(props + 20, 256)
+        mem.free(props)
+        print("VULKAN_DEVICE", j, "name", name, "vendorID", vendor_id, "deviceID", device_id,
+              "deviceType", device_type, "apiVersion", api_version, "driverVersion", driver_version)
+        j += 1
+
+    vkDestroyInstance(instance, 0)
+    return build_vulkan_backend_desc(ev, count > 0)

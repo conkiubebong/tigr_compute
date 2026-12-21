@@ -1,0 +1,70 @@
+# Conformance test for the Vulkan claim-construction logic (B02). Pure
+# Tigr: never calls probe_vulkan_instance (FFI), so this runs under
+# `daomai run` with no vulkan-1.dll involved.
+#   daomai run --path . --path ..\tigr_tensor tests/test_vulkan.tg
+import sys
+from compute import Claim, ProbeEvidence, validate_claim
+from compute import BackendDesc, build_vulkan_backend_desc, VULKAN_BACKEND_ID, VULKAN_COMPUTE_DISPATCH_BLOCKER
+
+passed: list[int] = [0]
+failed: list[int] = [0]
+
+
+def check(name: str, ok: bool) -> None:
+    if ok:
+        passed[0] = passed[0] + 1
+    else:
+        failed[0] = failed[0] + 1
+        print("FAIL", name)
+
+
+def contains(s: str, sub: str) -> bool:
+    n: int = len(sub)
+    for i in range(len(s) - n + 1):
+        if s[i:i + n] == sub:
+            return True
+    return False
+
+
+def test_vulkan_claims() -> None:
+    # No artifact evidence (as under the interpreter, or a build that never
+    # hashed itself): enum_ok alone is not enough for VERIFIED.
+    bare: ProbeEvidence = ProbeEvidence("", "", "work/discovery/B02-gpu-vulkan.md#probe-windows-x64", "tigr-interpreter")
+    d0: BackendDesc = build_vulkan_backend_desc(bare, True)
+    check("no artifact: available NOT_PROBED", d0.claims.available.status == "NOT_PROBED")
+    check("dispatch always BLOCKED", d0.claims.inference.status == "BLOCKED")
+    check("dispatch blocker text set", d0.claims.inference.blocker == VULKAN_COMPUTE_DISPATCH_BLOCKER)
+    validate_claim(d0.claims.available)
+    validate_claim(d0.claims.inference)
+    check("backend id", d0.backend_id == VULKAN_BACKEND_ID)
+    check("kind gpu, subtype vulkan-instance-enum", d0.kind == "gpu" and d0.subtype == "vulkan-instance-enum")
+    check("not a reference backend", not d0.reference)
+
+    # A hashed native artifact with a compiler commit, probe passed.
+    hashed: ProbeEvidence = ProbeEvidence("ab12", "c0ffee", "work/discovery/B02-gpu-vulkan.md#probe-windows-x64", "tigr-native")
+    d1: BackendDesc = build_vulkan_backend_desc(hashed, True)
+    check("hashed native + passed: available VERIFIED", d1.claims.available.status == "VERIFIED")
+    check("compute dispatch still BLOCKED even when enumeration passed", d1.claims.inference.status == "BLOCKED")
+    validate_claim(d1.claims.available)
+    validate_claim(d1.claims.inference)
+    js: str = d1.to_json()
+    check("json reports kind gpu", contains(js, "\"kind\":\"gpu\""))
+    check("json has no fake acceleration op/dtype entries", contains(js, "\"ops\":[]") and contains(js, "\"dtypes\":[]"))
+    check("no unavailable_reason when enum passed", not contains(js, "unavailable_reason"))
+
+    # Hashed artifact but the probe itself failed (e.g. vkCreateInstance
+    # returned a non-zero VkResult).
+    d2: BackendDesc = build_vulkan_backend_desc(hashed, False)
+    check("hashed native + failed: available FAILED", d2.claims.available.status == "FAILED")
+    check("unavailable_reason set on failure", len(d2.info.unavailable_reason) > 0)
+    validate_claim(d2.claims.available)
+
+
+def main() -> None:
+    test_vulkan_claims()
+    print("vulkan claim tests: passed", passed[0], "failed", failed[0])
+    if failed[0] > 0:
+        sys.exit(1)
+
+
+main()

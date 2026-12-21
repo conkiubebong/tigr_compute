@@ -1,0 +1,27 @@
+# Native-only Vulkan instance/device enumeration entry point (B02). Calls
+# real vulkan-1.dll functions, so it must be built for windows-x64 and run
+# as a native binary; it raises under `daomai run` at the first @extern call.
+#   daomai build tests/vulkan_probe.tg --path . --path ..\tigr_tensor --strict --no-cache --target windows-x64 -o out\vulkan_probe.exe
+#   out\vulkan_probe.exe <artifact_sha256> <compiler_commit>   (the harness hashes the exe first)
+import sys
+from compute import ProbeEvidence, validate_claim, BackendDesc, probe_vulkan_instance
+
+
+def main() -> None:
+    argv: list[str] = sys.argv
+    sha: str = ""
+    commit: str = ""
+    if len(argv) > 2:
+        sha = argv[1]
+        commit = argv[2]
+    runtime: str = "tigr-native"
+    if len(sha) == 0:
+        runtime = "tigr-interpreter"
+    ev: ProbeEvidence = ProbeEvidence(sha, commit, "work/discovery/B02-gpu-vulkan.md#probe-windows-x64", runtime)
+    d: BackendDesc = probe_vulkan_instance(ev)
+    validate_claim(d.claims.available)
+    validate_claim(d.claims.inference)
+    print("CAPABILITY_JSON", d.to_json())
+
+
+main()
