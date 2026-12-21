@@ -9,5 +9,4 @@ from ._plan import ExecutionPlan, PlanLimits, op_name, HARD_MAX_OPS, HARD_MAX_DE
 from ._fence import Fence, pending_fences
 from ._cpu import CpuReferenceBackend, ExecResult, ErrorInfo, CPU_BACKEND_ID, estimate_temp_bytes
 from ._dispatch import Dispatcher
-from ._matmul import matmul_tiled
 from ._npu import NPU_BACKEND_ID, NPU_UNAVAILABLE_REASON, probe_npu
