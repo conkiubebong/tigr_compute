@@ -8,6 +8,7 @@ from compute import Claim, Measurement, ProbeEvidence, validate_claim, claim_fro
 from compute import BackendDesc, contract_dispatchable, kernel_ready
 from compute import ExecutionPlan, PlanLimits, Fence, pending_fences
 from compute import CpuReferenceBackend, ExecResult, CPU_BACKEND_ID, estimate_temp_bytes, Dispatcher
+from compute import NPU_BACKEND_ID, probe_npu
 from compute._plan import dtype_code
 
 passed: list[int] = [0]
@@ -552,6 +553,66 @@ def test_capability(sha: str, commit: str) -> None:
     register_err("second reference backend rejected", d3, ref1, "MALFORMED", "backend.reference")
 
 
+# ---- NPU: honest absence + CPU fallback confirmation (B03) ------------
+def test_npu_absent(sha: str, commit: str) -> None:
+    be: CpuReferenceBackend = CpuReferenceBackend()
+    ev: ProbeEvidence = ProbeEvidence(sha, commit, "work/discovery/B03-npu-adapter.md#probe-windows-x64", "tigr-native")
+    if len(sha) == 0:
+        ev.runtime_version = "tigr-interpreter"
+    cpu_desc: BackendDesc = be.probe(ev)
+    npu_desc: BackendDesc = probe_npu("work/discovery/B03-npu-adapter.md#host-check")
+    check("npu kind is npu, subtype none", npu_desc.kind == "npu" and npu_desc.subtype == "none")
+    check("npu not a reference backend", not npu_desc.reference)
+    check("npu backend id", npu_desc.backend_id == NPU_BACKEND_ID)
+    validate_claim(npu_desc.claims.available)
+    validate_claim(npu_desc.claims.inference)
+    validate_claim(npu_desc.claims.backward)
+    validate_claim(npu_desc.claims.bulk_float_io)
+    validate_claim(npu_desc.claims.can_import_external_buffer)
+    check("npu every claim is well-formed", True)
+    check("npu available is UNSUPPORTED", npu_desc.claims.available.status == "UNSUPPORTED")
+    check("npu unavailable_reason set", len(npu_desc.info.unavailable_reason) > 0)
+    check("npu has no op/dtype entries", len(npu_desc.ops) == 0 and len(npu_desc.dtypes) == 0)
+    check("npu op falls back to UNSUPPORTED", npu_desc.op_status("add", "f64") == "UNSUPPORTED")
+    check("npu not kernel_ready", not kernel_ready(npu_desc, "add", "f64"))
+    check("npu not contract_dispatchable", not contract_dispatchable(npu_desc, "add", "f64", False))
+    js: str = npu_desc.to_json()
+    check("npu json reports kind npu honestly (not omitted)", contains(js, "\"kind\":\"npu\""))
+    check("npu json claims no VERIFIED anywhere", not contains(js, "VERIFIED"))
+
+    p: ExecutionPlan = make_main_plan()
+    # "Best available backend" must still fall back to CPU scalar when NPU is
+    # present but unsupported, in either registration order, and must actually
+    # run the plan rather than silently failing.
+    d1: Dispatcher = Dispatcher()
+    d1.register(probe_npu("work/discovery/B03-npu-adapter.md#host-check"))
+    d1.register(cpu_desc)
+    d2: Dispatcher = Dispatcher()
+    d2.register(cpu_desc)
+    d2.register(probe_npu("work/discovery/B03-npu-adapter.md#host-check"))
+    if len(sha) == 0:
+        select_err("npu+cpu interpreter (npu first): reports npu's own status first", d1, p, False, "CAPABILITY_UNVERIFIED", "backend.unsupported")
+        select_err("npu+cpu interpreter (cpu first): reports cpu's own status first", d2, p, False, "CAPABILITY_UNVERIFIED", "backend.not_probed")
+    else:
+        check("npu first: falls back to cpu-scalar-ref", d1.select(p, False) == "cpu-scalar-ref")
+        check("cpu first: still selects cpu-scalar-ref", d2.select(p, False) == "cpu-scalar-ref")
+        ins: list[TensorDesc] = []
+        outs: list[TensorDesc] = []
+        for i in range(3):
+            ins.append(tensor_empty("f64", shape1(4), "job.test"))
+        outs.append(tensor_empty("f64", shape1(4), "job.test"))
+        from_list_f(ins[0], vec(1.0, 2.0, 3.0, 4.0))
+        from_list_f(ins[1], vec(0.5, 0.5, 0.5, 0.5))
+        from_list_f(ins[2], vec(2.0, -1.0, 0.5, 4.0))
+        r: ExecResult = d1.dispatch(p, ins, outs, False)
+        check("npu present but unusable: dispatch still runs on cpu-scalar-ref",
+              r.ok() and r.scalars[0] == 20.25 and r.backend_id == "cpu-scalar-ref")
+        for t in ins:
+            t.close()
+        for t2 in outs:
+            t2.close()
+
+
 def main() -> None:
     argv: list[str] = sys.argv
     sha: str = ""
@@ -566,6 +627,7 @@ def main() -> None:
     test_binding_errors()
     test_incomplete_submit()
     test_capability(sha, commit)
+    test_npu_absent(sha, commit)
     print("compute tests: passed", passed[0], "failed", failed[0])
     if failed[0] > 0:
         sys.exit(1)

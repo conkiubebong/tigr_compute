@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Honest-absence NPU descriptor (tensor-backend.md section 5, capability.md section 5).
+
+B03 checked this host for any vendor NPU runtime or driver reachable from
+DaoMai: no QNN/NNAPI/OpenVINO files, no NPU PnP device, and the GPU present
+is a pre-compute-shader NVIDIA Quadro K5000 (no vendor NPU either).
+DirectML.dll and onnxruntime.dll exist under System32, but as generic
+Windows OS components with no execution provider wired to any Tigr module;
+DaoMai 0.2.36 exposes no NPU FFI/ABI surface at the language level (tigr_ffi
+has no NPU-specific headers, and tigr_compute's own backend registry had no
+NPU scaffolding before this file). There is therefore nothing to probe.
+
+probe_npu() returns a descriptor with every claim UNSUPPORTED instead of
+omitting the backend or inventing a fake delegate path (capability.md
+section 5 allows a hand/config-only report to contain only DECLARED,
+NOT_PROBED, UNSUPPORTED or BLOCKED). register() accepts it like any other
+descriptor; the dispatcher never selects or runs it, because
+contract_dispatchable and kernel_ready both require available.verified()."""
+
+from ._claim import Claim, Measurement
+from ._backend import BackendDesc
+
+NPU_BACKEND_ID: str = "npu-none"
+NPU_UNAVAILABLE_REASON: str = (
+    "no vendor NPU driver, runtime or hardware was found on this host "
+    "(no QNN/NNAPI/OpenVINO files, no NPU PnP device; DirectML.dll and "
+    "onnxruntime.dll are present only as generic Windows components with no "
+    "NPU execution provider) and DaoMai 0.2.36 exposes no NPU FFI/ABI at the "
+    "language level"
+)
+
+
+def probe_npu(evidence_ref: str) -> BackendDesc:
+    """Return the honest NPU descriptor for this host.
+
+    Every claim is UNSUPPORTED with the same evidence_ref (the discovery note
+    that recorded the host check); UNSUPPORTED does not require evidence_ref
+    under validate_claim, but it is kept here for traceability. No op or
+    dtype entries are added, so op_status()/dtype_status() fall back to their
+    own UNSUPPORTED default for anything asked of this backend."""
+    unsupported: Claim = Claim("UNSUPPORTED", "probe", evidence_ref)
+    return BackendDesc(NPU_BACKEND_ID, "npu", "none", False, "n/a",
+                        unsupported, Claim("UNSUPPORTED", "probe", evidence_ref),
+                        Claim("UNSUPPORTED", "probe", evidence_ref),
+                        Claim("UNSUPPORTED", "probe", evidence_ref),
+                        Measurement("NOT_APPLICABLE", "bytes"),
+                        Claim("UNSUPPORTED", "probe", evidence_ref), NPU_UNAVAILABLE_REASON)
