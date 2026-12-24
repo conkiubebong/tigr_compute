@@ -99,9 +99,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -Runtime
 ```
 
 The runner also builds the Android ARM64 and ARMv7 test executables. Those gates
-are build-only until the binaries are executed on devices. Linux x64 native
-execution on Debian WSL passes the functional suite, while the probe remains
-`NOT_PROBED` there because `sys.argv` does not deliver the supplied artifact identity.
+are build-only until the binaries are executed on devices. On Linux the same
+runner builds and executes the linux-x64 binaries. A native Linux binary's `sys.argv` omits
+the program name, so the test programs read their arguments from the end. The heap-block leak gate needs
+`--mem-stats`, which linux-x64 binaries do not implement, so it runs on Windows only; on Linux
+the leak driver still has to exit cleanly with no open buffer, tensor or fence.
 
 ## DaoMai 0.2.36 `--strict` constraints this code works around
 

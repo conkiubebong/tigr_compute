@@ -61,10 +61,13 @@ def probe_round(be: CpuReferenceBackend) -> int:
 def main() -> None:
     n: int = 10
     argv: list[str] = sys.argv
-    if len(argv) > 1:
-        n = int(argv[1])
+    # "<rounds> [probe]" is read from the end: a native linux-x64 binary's sys.argv has no program name.
+    with_probe: bool = len(argv) > 0 and argv[len(argv) - 1] == "probe"
+    if with_probe:
+        n = int(argv[len(argv) - 2])
+    elif len(argv) > 0 and argv[len(argv) - 1][0] >= "0" and argv[len(argv) - 1][0] <= "9":
+        n = int(argv[len(argv) - 1])
     be: CpuReferenceBackend = CpuReferenceBackend()
-    with_probe: bool = len(argv) > 2
     acc: float = 0.0
     for i in range(n):
         acc = acc + round_trip(be, i)
