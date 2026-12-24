@@ -6,7 +6,7 @@ param(
     [string]$Daomai = 'daomai',
     [string]$Tensor = '',
     [string]$RuntimeRoot = '',
-    [string]$Commit = 'bbda5f51114ddeaa243a00de9cf9b83ccb71ca17'
+    [string]$Commit = '5f7ce8de068c6b6fd8d987b7be6a6a1393e9342c'
 )
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root

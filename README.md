@@ -3,11 +3,10 @@
 ## Package install
 
 ```sh
-daomai install tigr_tensor-0.1.0 tigr_compute-0.1.0
+daomai install tigr_tensor-0.1.1 tigr_compute-0.1.1
 ```
 
-Use DaoMai 0.2.36 for the verified source and native x64 smoke checks. Set
-DAOMAI_GITHUB_AUTH to a GitHub Authorization header for the private packages.
+Use DaoMai 0.2.41 for the verified source and native x64 smoke checks.
 
 Backend capability, execution plans, a CPU scalar reference backend and dispatch for the
 TANN contract v1 (`TigrAI/contracts/v1/tensor-backend.md` §5, `capability.md`,
@@ -33,6 +32,10 @@ TANN contract v1 (`TigrAI/contracts/v1/tensor-backend.md` §5, `capability.md`,
 - `Dispatcher`: selects a backend from claims. Only `cpu-scalar-ref` has an executor. A
   GPU/NPU descriptor can be registered, but dispatching to it raises
   `UNSUPPORTED/backend.no_executor`.
+
+- `matmul_tiled`: tiled scalar matmul over tigr_tensor's public `dot` and views.
+- `probe_npu` and `probe_vulkan_instance`: capability probes only. NPU is reported as
+  unsupported, and no compute work is dispatched to Vulkan.
 
 This package implements no GPU, NPU, SIMD or bulk-float acceleration and claims none.
 Dependency direction: `compute → tensor` only. `tigr_tensor` never imports `compute`.
@@ -87,7 +90,7 @@ def main() -> None:
 main()
 ```
 
-For local testing, use `tigr_tensor` revision `01f3e3e64c05183d729beeefa89dfefe73f54f2a`.
+For local testing, use `tigr_tensor` v0.1.1.
 Run the interpreter, strict Windows native and leak gates with the compiler checkout
 that matches the installed DaoMai:
 
