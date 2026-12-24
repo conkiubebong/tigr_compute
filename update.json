@@ -14,7 +14,7 @@
     "fence",
     "cpu"
   ],
-  "latest": "v0.1.0",
+  "latest": "v0.1.1",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_compute/releases/download/v0.1.0/tigr_compute-v0.1.0.zip",
@@ -25,6 +25,16 @@
       },
       "toolchain": "DaoMai 0.2.36",
       "baseline_commit": "b13ec6f401e4e75c2c034d97be1b844316a8a515"
+    },
+    "v0.1.1": {
+      "url": "https://github.com/conkiubebong/tigr_compute/releases/download/v0.1.1/tigr_compute-v0.1.1.zip",
+      "sha256": "9fc336abad79c947f599eeef2f49a1159948eb55663517469c152baba1b795e3",
+      "date": "2026-12-24",
+      "dependencies": {
+        "tigr_tensor": "v0.1.1"
+      },
+      "toolchain": "DaoMai 0.2.41",
+      "baseline_commit": "8fda54f48bfcade23efc523ee3cba17042fceb2e"
     }
   },
   "imports": [
